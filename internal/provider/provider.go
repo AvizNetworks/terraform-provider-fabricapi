@@ -203,6 +203,8 @@ func (p *FabricAPIProvider) Resources(ctx context.Context) []func() resource.Res
 		NewFabricWebhookResource,
 		NewTenantWebhookResource,
 		NewIpamConfigResource,
+		NewNicoConfigResource,
+		NewNvcmConfigResource,
 		NewDhcpReconcileResource,
 		NewTenantDhcpRetryResource,
 	}

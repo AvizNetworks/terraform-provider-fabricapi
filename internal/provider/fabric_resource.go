@@ -47,7 +47,7 @@ type FabricSuConfigModel struct {
 	MaxNumberOfSUs types.Int64  `tfsdk:"max_number_of_sus"`
 	HostsPerSU     types.String `tfsdk:"hosts_per_su"`
 	HostMap        types.Map    `tfsdk:"host_map"`
-	// RackHostMap is the gb200/gb300-only host layout: SU index -> {rack name ->
+	// RackHostMap is the gb200/gb300/vr_nvl72-only host layout: SU index -> {rack name ->
 	// host count}, matching the ONES UI's rack/node picker for those node types
 	// (FabricSuConfig.jsx). Ignored for every other node_type. See the schema
 	// description for why this can't just be host_map with a looser element type.
@@ -79,6 +79,9 @@ type FabricNetworkConfigModel struct {
 	DpuHbn                     types.Bool   `tfsdk:"dpu_hbn"`
 	IsVxlanFabric              types.Bool   `tfsdk:"is_vxlan_fabric"`
 	StorageTenantAware         types.Bool   `tfsdk:"storage_tenant_aware"`
+	NicoEnabled                types.Bool   `tfsdk:"nico_enabled"`
+	EwConfigManager            types.String `tfsdk:"ew_config_manager"`
+	Gateway                    types.Bool   `tfsdk:"gateway"`
 }
 
 type FabricResourceModel struct {
@@ -108,10 +111,10 @@ func (r *FabricResource) Schema(ctx context.Context, req resource.SchemaRequest,
 				},
 			},
 			"type": schema.StringAttribute{
-				MarkdownDescription: "Fabric type. One of \"NVIDIA SpX RA 1.3\", \"NVIDIA SpX RA 2.1\", \"Aviz RA 1.0\" (matching the ONES UI's fabric type list).",
+				MarkdownDescription: "Fabric type. One of \"" + fabricTypeSpX + "\", \"" + fabricTypeAviz + "\" (the ONES UI's fabric type list), or \"" + fabricTypeSpX13 + "\". New NVIDIA SpX RA fabrics use \"" + fabricTypeSpX + "\" (no version: ONES picks the RA version from the switches' Cumulus version); \"" + fabricTypeSpX21 + "\" is still accepted for existing configurations and behaves the same.",
 				Required:            true,
 				Validators: []validator.String{
-					stringvalidator.OneOf("NVIDIA SpX RA 1.3", "NVIDIA SpX RA 2.1", "Aviz RA 1.0"),
+					stringvalidator.OneOf(fabricTypeSpX13, fabricTypeSpX, fabricTypeSpX21, fabricTypeAviz),
 				},
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.RequiresReplace(),
@@ -149,7 +152,7 @@ func (r *FabricResource) Schema(ctx context.Context, req resource.SchemaRequest,
 				},
 				Attributes: map[string]schema.Attribute{
 					"node_type": schema.StringAttribute{
-						MarkdownDescription: "GPU node hardware, e.g. \"gb200\", \"gb300\", \"b300_32\", \"b300_64\", \"rtxpro_4\", \"rtxpro_8\". Leave unset for the default (\"dgx\") — dgx is not itself a value you need to set.",
+						MarkdownDescription: "GPU node hardware, matching the ONES UI's \"GPU Node\" choice: \"hgx_32\"/\"hgx_64\" (H100/H200/B200, 32 or 64 nodes per SU), \"b300_32\"/\"b300_64\" (B300), \"gb200\", \"gb300\", \"rtxpro_4\"/\"rtxpro_8\" (RTX Pro, 4 or 8 GPUs per server), and on \"" + fabricTypeAviz + "\" only \"" + nodeTypeVeraRubin + "\" (Vera Rubin NVL72). Leave unset for the legacy default (\"dgx\", Aviz RA 1.0 only). gb200, gb300 and vr_nvl72 need `rack_host_map`.",
 						Optional:            true,
 						Computed:            true,
 						PlanModifiers: []planmodifier.String{
@@ -167,7 +170,7 @@ func (r *FabricResource) Schema(ctx context.Context, req resource.SchemaRequest,
 						Required:            true,
 					},
 					"host_map": schema.MapAttribute{
-						MarkdownDescription: "SU index -> host count, matching the addFabricData `hostMap` field (e.g. {\"0\" = \"1\"}). Optional: if unset, it is derived automatically from `hosts_per_su` (e.g. \"{0:1}\" -> {\"0\" = \"1\"}), since the API requires both fields to carry the same data. Ignored when `rack_host_map` is set (gb200/gb300 only).",
+						MarkdownDescription: "SU index -> host count, matching the addFabricData `hostMap` field (e.g. {\"0\" = \"1\"}). Optional: if unset, it is derived automatically from `hosts_per_su` (e.g. \"{0:1}\" -> {\"0\" = \"1\"}), since the API requires both fields to carry the same data. Ignored when `rack_host_map` is set (gb200/gb300/vr_nvl72 only).",
 						Optional:            true,
 						Computed:            true,
 						ElementType:         types.StringType,
@@ -176,13 +179,13 @@ func (r *FabricResource) Schema(ctx context.Context, req resource.SchemaRequest,
 						},
 					},
 					"rack_host_map": schema.MapAttribute{
-						MarkdownDescription: "**gb200/gb300 only.** SU index -> {rack name -> host count}, e.g. " +
+						MarkdownDescription: "**gb200/gb300/vr_nvl72 only.** SU index -> {rack name -> host count}, e.g. " +
 							"`{\"0\" = {\"rack1\" = \"5\", \"rack2\" = \"6\", \"rack3\" = \"4\"}}` for a gb300 SU with 3 " +
 							"racks. The addFabricData `hostMap` field needs this nested shape for `node_type` " +
-							"\"gb200\"/\"gb300\" to get the right rack-based hosts (`su00-rack00-node00`, ...), and is " +
+							"\"gb200\"/\"gb300\"/\"vr_nvl72\" to get the right rack-based hosts (`su00-rack00-node00`, ...), and is " +
 							"**required** for those node types: a flat count would be applied to every rack, " +
 							"multiplying the hosts. Rack keys must be exactly " +
-							"\"rack1\"/\"rack2\"/\"rack3\" (gb300: 3 racks; gb200: 2), max 18 nodes/rack, matching " +
+							"\"rack1\"..\"rackN\": gb200 has 2 racks per SU, gb300 3 (on NVIDIA SpX RA, 2 or 3: the number of racks in SU 0 sets it), vr_nvl72 14. Max 18 nodes/rack, matching " +
 							"the ONES UI's rack/node picker. When set, takes precedence over `host_map`/`hosts_per_su` " +
 							"for the request's `hostMap` field — but `hosts_per_su` is still required and must be " +
 							"set to the same data as raw JSON (e.g. `\"{\\\"0\\\":{\\\"rack1\\\":\\\"5\\\",\\\"rack2\\\":\\\"6\\\",\\\"rack3\\\":\\\"4\\\"}}\"`), matching how the ONES UI round-trips `suHostCnt` for these node types.",
@@ -230,7 +233,7 @@ func (r *FabricResource) Schema(ctx context.Context, req resource.SchemaRequest,
 						},
 					},
 					"network_type": schema.StringAttribute{
-						MarkdownDescription: "E-W technology: \"ethernet\" or \"infiniband\", matching the ONES UI's \"Technology\" radio. Only valid when `enable_east_west_networking` is true. Defaults to \"infiniband\" for node_type \"gb200\" (the UI forces it) and \"ethernet\" otherwise. NVIDIA SpX RA 2.1 only supports \"ethernet\"; gb200 only supports \"infiniband\". The provider derives the fabric's `gpuScaleMode` from this and `node_type` the same way the UI does (e.g. SCALE_OUT_ETH, SCALE_OUT_IB, SCALE_OUT_SCALE_UP_IB for GB200/GB300 NVLink scale-up). With \"infiniband\", no GPU subnet is used and the request is sent with `enableEW = false`, as the UI does (InfiniBand is UFM-managed, so no E-W switches are generated).",
+						MarkdownDescription: "E-W technology: \"ethernet\" or \"infiniband\", matching the ONES UI's \"Technology\" radio. Only valid when `enable_east_west_networking` is true. Defaults to \"infiniband\" for node_type \"gb200\" on Aviz RA 1.0 (the UI's default there) and \"ethernet\" otherwise. RTX Pro and Vera Rubin (vr_nvl72) only support \"ethernet\". The provider derives the fabric's `gpuScaleMode` from this and `node_type` the same way the UI does (e.g. SCALE_OUT_ETH, SCALE_OUT_IB, and SCALE_OUT_SCALE_UP_ETH/SCALE_OUT_SCALE_UP_IB for GB200/GB300/Vera Rubin NVLink scale-up). With \"infiniband\", no GPU subnet is used and the request is sent with `enableEW = false`, as the UI does (InfiniBand is UFM-managed, so no E-W switches are generated).",
 						Optional:            true,
 						Computed:            true,
 						Validators: []validator.String{
@@ -241,7 +244,7 @@ func (r *FabricResource) Schema(ctx context.Context, req resource.SchemaRequest,
 						},
 					},
 					"starting_subnet_gpu": schema.StringAttribute{
-						MarkdownDescription: "Starting GPU subnet first octet: \"10\", \"172\" or \"192\". Required when `enable_east_west_networking` is true with Ethernet; must be unset for InfiniBand. For NVIDIA SpX RA 2.1 it is fixed to \"172\" (sent automatically when unset).",
+						MarkdownDescription: "Starting GPU subnet first octet: \"10\", \"172\" or \"192\". Required when `enable_east_west_networking` is true with Ethernet; must be unset for InfiniBand. For NVIDIA SpX RA with Ethernet it is fixed to \"172\" (sent automatically when unset).",
 						Optional:            true,
 					},
 					"ew_tenant_aware": schema.BoolAttribute{
@@ -280,7 +283,7 @@ func (r *FabricResource) Schema(ctx context.Context, req resource.SchemaRequest,
 					// network_config RequiresReplace, so a computed "numbered" would
 					// plan a destroy/recreate of every existing fabric on upgrade.
 					"ns_bgp_mode": schema.StringAttribute{
-						MarkdownDescription: "North-south BGP peering mode: \"" + nsBgpModeNumbered + "\" (the existing behavior) or \"" + nsBgpModeUnnumbered + "\". Unset means \"" + nsBgpModeNumbered + "\". \"" + nsBgpModeUnnumbered + "\" makes ONES set `BGP_U: true` in the generated fabric YAML, and requires `enable_north_south_networking = true`. Needs an ONES build with `nsBgpMode` support in addFabricData (older builds ignore it and keep `BGP_U: false`). Note: `BGP_U` is a single fabric-wide setting in ONES, so it applies to the E-W BGP configuration too.",
+						MarkdownDescription: "North-south BGP peering mode: \"" + nsBgpModeNumbered + "\" (the existing behavior) or \"" + nsBgpModeUnnumbered + "\". Unset means \"" + nsBgpModeNumbered + "\", or \"" + nsBgpModeUnnumbered + "\" with N-S on and `dpu_hbn` true (as the ONES UI does). \"" + nsBgpModeUnnumbered + "\" makes ONES set `BGP_U: true` in the generated fabric YAML, and requires `enable_north_south_networking = true`. Needs an ONES build with `nsBgpMode` support in addFabricData (older builds ignore it and keep `BGP_U: false`). Note: `BGP_U` is a single fabric-wide setting in ONES, so it applies to the E-W BGP configuration too.",
 						Optional:            true,
 						Validators: []validator.String{
 							stringvalidator.OneOf(nsBgpModeNumbered, nsBgpModeUnnumbered),
@@ -303,7 +306,7 @@ func (r *FabricResource) Schema(ctx context.Context, req resource.SchemaRequest,
 						Optional:            true,
 					},
 					"dpu_hbn": schema.BoolAttribute{
-						MarkdownDescription: "Enable DPU/HBN offload for the east-west network — GPU hosts connect through a BlueField DPU running HBN instead of directly to the E-W leaf, matching the ONES UI's HBN toggle. Only meaningful when `enable_east_west_networking` is true. Defaults to false if unset. Devices discovered on an HBN fabric are read with `fabricapi_vf_interfaces` and bound to a tenant with `fabricapi_vf_assign`, not through the whole-server/per-GPU allocation resources. The ONES UI forces `is_vxlan_fabric` to VXLAN whenever this is true; so does the provider (it is set to true when unset, and `is_vxlan_fabric = false` is rejected).",
+						MarkdownDescription: "Enable DPU/HBN offload for the east-west network — GPU hosts connect through a BlueField DPU running HBN instead of directly to the E-W leaf, matching the ONES UI's HBN toggle. Only meaningful when `enable_east_west_networking` is true. Defaults to false if unset. Devices discovered on an HBN fabric are read with `fabricapi_vf_interfaces` and bound to a tenant with `fabricapi_vf_assign`, not through the whole-server/per-GPU allocation resources. The ONES UI forces `is_vxlan_fabric` to VXLAN whenever this is true; so does the provider (it is set to true when unset, and `is_vxlan_fabric = false` is rejected). With N-S on, it also makes `ns_bgp_mode` default to \"unnumbered\", like the UI.",
 						Optional:            true,
 						Computed:            true,
 						PlanModifiers: []planmodifier.Bool{
@@ -317,6 +320,24 @@ func (r *FabricResource) Schema(ctx context.Context, req resource.SchemaRequest,
 						PlanModifiers: []planmodifier.Bool{
 							boolplanmodifier.UseStateForUnknown(),
 						},
+					},
+					// nico_enabled, ew_config_manager and gateway are Optional only (no
+					// computed default), like ns_bgp_mode: network_config RequiresReplace,
+					// so a computed value would replace every existing fabric on upgrade.
+					"nico_enabled": schema.BoolAttribute{
+						MarkdownDescription: "**NVIDIA SpX RA only.** NVIDIA Infra Controller (NICo) manages the fabric's DPUs — the ONES UI's \"NICo\" checkbox in the N-S section. Requires `enable_north_south_networking = true`. Turns on `dpu_hbn` (and so VXLAN) and makes `ns_bgp_mode` \"unnumbered\" when they are unset; an explicit `dpu_hbn = false` or `ns_bgp_mode = \"numbered\"` is rejected. Unset means false, except with `ew_config_manager = \"NVCM\"` and N-S on, where it defaults to true as the UI ticks it.",
+						Optional:            true,
+					},
+					"ew_config_manager": schema.StringAttribute{
+						MarkdownDescription: "Who configures the E-W switches: \"" + ewConfigManagerOnes + "\" (default when unset) or \"" + ewConfigManagerNvcm + "\" — the ONES UI's \"NVCM\" checkbox in the E-W section. \"" + ewConfigManagerNvcm + "\" needs type \"" + fabricTypeSpX + "\", Ethernet E-W and node_type one of " + strings.Join(nvcmNodeTypes, ", ") + ". Only \"" + ewConfigManagerNvcm + "\" is sent; unset/\"" + ewConfigManagerOnes + "\" leaves the field out, as the UI does on create.",
+						Optional:            true,
+						Validators: []validator.String{
+							stringvalidator.OneOf(ewConfigManagerOnes, ewConfigManagerNvcm),
+						},
+					},
+					"gateway": schema.BoolAttribute{
+						MarkdownDescription: "Add the external Aviz gateway cabled to the N-S border leafs — the ONES UI's \"Aviz Gateway\" checkbox. Requires `enable_north_south_networking = true`. ONES adds a `gateway-00` device to the YAML and inventory, and FM routes the border-leaf gateway links and writes the gateway itself. Unset means false.",
+						Optional:            true,
 					},
 					"storage_tenant_aware": schema.BoolAttribute{
 						MarkdownDescription: "Whether storage NICs participate in tenant isolation, matching the ONES UI's \"Tenant aware (Storage)\" Yes/No toggle in the N-S network step. Defaults to `false` if unset, matching the UI's default — except SONiC N-S on fabric types other than Aviz RA 1.0, where the UI forces it to true.",
@@ -413,13 +434,29 @@ func (r *FabricResource) Create(ctx context.Context, req resource.CreateRequest,
 	if !data.NetworkConfig.NsOperatingSystem.IsNull() && !data.NetworkConfig.NsOperatingSystem.IsUnknown() && strings.TrimSpace(data.NetworkConfig.NsOperatingSystem.ValueString()) != "" {
 		nsOperatingSystem = data.NetworkConfig.NsOperatingSystem.ValueString()
 	}
-	nsBgpMode := nsBgpModeNumbered
+	// "" when unset (means numbered), so NICo can fill in unnumbered while an
+	// explicit "numbered" is still rejected with it.
+	nsBgpMode := ""
 	if !data.NetworkConfig.NsBgpMode.IsNull() && !data.NetworkConfig.NsBgpMode.IsUnknown() && strings.TrimSpace(data.NetworkConfig.NsBgpMode.ValueString()) != "" {
 		nsBgpMode = data.NetworkConfig.NsBgpMode.ValueString()
 	}
 	dpuHbn := false
-	if !data.NetworkConfig.DpuHbn.IsNull() && !data.NetworkConfig.DpuHbn.IsUnknown() {
+	dpuHbnSet := !data.NetworkConfig.DpuHbn.IsNull() && !data.NetworkConfig.DpuHbn.IsUnknown()
+	if dpuHbnSet {
 		dpuHbn = data.NetworkConfig.DpuHbn.ValueBool()
+	}
+	nicoEnabled := false
+	nicoEnabledSet := !data.NetworkConfig.NicoEnabled.IsNull() && !data.NetworkConfig.NicoEnabled.IsUnknown()
+	if nicoEnabledSet {
+		nicoEnabled = data.NetworkConfig.NicoEnabled.ValueBool()
+	}
+	ewConfigManager := ""
+	if !data.NetworkConfig.EwConfigManager.IsNull() && !data.NetworkConfig.EwConfigManager.IsUnknown() {
+		ewConfigManager = strings.TrimSpace(data.NetworkConfig.EwConfigManager.ValueString())
+	}
+	gateway := false
+	if !data.NetworkConfig.Gateway.IsNull() && !data.NetworkConfig.Gateway.IsUnknown() {
+		gateway = data.NetworkConfig.Gateway.ValueBool()
 	}
 	// Defaults match the ONES UI for a new fabric (FabricNetwork.jsx formData):
 	// VLAN, storage not tenant aware. applyForcedDefaults later overrides the
@@ -532,10 +569,15 @@ func (r *FabricResource) Create(ctx context.Context, req resource.CreateRequest,
 		StartingSubnetStorage: startingSubnetStorage,
 		StartingSubnetTenants: startingSubnetTenants,
 		DpuHbn:                dpuHbn,
+		DpuHbnSet:             dpuHbnSet,
 		IsVxlanFabric:         isVxlanFabric,
 		IsVxlanFabricSet:      isVxlanFabricSet,
 		StorageTenantAware:    storageTenantAware,
 		StorageTenantAwareSet: storageTenantAwareSet,
+		NicoEnabled:           nicoEnabled,
+		NicoEnabledSet:        nicoEnabledSet,
+		EwConfigManager:       ewConfigManager,
+		Gateway:               gateway,
 	}
 	in.applyForcedDefaults()
 	// Error summaries match the ONES UI's own validation messages
@@ -549,7 +591,7 @@ func (r *FabricResource) Create(ctx context.Context, req resource.CreateRequest,
 		return
 	}
 
-	gpuScaleMode, scaleUpNvLink := gpuScaleModeFor(in.Type, in.NodeType, in.NetworkType, in.EnableEW)
+	gpuScaleMode, scaleUpNvLink := gpuScaleModeFor(in.NodeType, in.NetworkType, in.EnableEW)
 	// The UI sends enableEW=false for InfiniBand (payloadToSend): UFM manages
 	// that network, so no E-W switches are generated.
 	sendEnableEW := in.EnableEW && in.NetworkType != networkTypeInfiniband
@@ -568,6 +610,11 @@ func (r *FabricResource) Create(ctx context.Context, req resource.CreateRequest,
 	sendNsBgpMode := ""
 	if in.NsBgpMode == nsBgpModeUnnumbered {
 		sendNsBgpMode = nsBgpModeUnnumbered
+	}
+	// The UI leaves ewConfigManager out for ONES on create.
+	sendEwConfigManager := ""
+	if in.EwConfigManager == ewConfigManagerNvcm {
+		sendEwConfigManager = ewConfigManagerNvcm
 	}
 
 	reqBody := FabricDataRequest{
@@ -602,7 +649,8 @@ func (r *FabricResource) Create(ctx context.Context, req resource.CreateRequest,
 		OperatingSystemF: nsOperatingSystem,
 		OperatingSystemS: nsOperatingSystem,
 
-		DpuHbn:             dpuHbn,
+		DpuHbn:             in.DpuHbn,
+		IsDPUFabric:        in.DpuHbn,
 		IsVxlanFabric:      in.IsVxlanFabric,
 		StorageTenantAware: in.StorageTenantAware,
 		NsBgpMode:          sendNsBgpMode,
@@ -615,6 +663,17 @@ func (r *FabricResource) Create(ctx context.Context, req resource.CreateRequest,
 		Dedicated:      enableNS && dedicatedStorage,
 		EwTenantAware:  sendEwTenantAware,
 		DeploymentType: "DEFAULT",
+
+		NicoEnabled:     in.NicoEnabled,
+		EwConfigManager: sendEwConfigManager,
+	}
+	if in.Gateway {
+		// FabricNetwork.jsx: the form's `gateway` flag plus isGatewayFabric, and
+		// FM routes the border leaf gateway links and writes the gateway itself.
+		reqBody.Gateway = true
+		reqBody.IsGatewayFabric = true
+		reqBody.BorderLeafGatewayMode = true
+		reqBody.GatewayWriterMode = "ONES"
 	}
 
 	respBody, err := r.client.CreateFabricData(ctx, reqBody)
@@ -634,7 +693,8 @@ func (r *FabricResource) Create(ctx context.Context, req resource.CreateRequest,
 	data.NetworkConfig.EnableNorthSouthNetworking = types.BoolValue(enableNS)
 	data.NetworkConfig.NsOperatingSystem = types.StringValue(nsOperatingSystem)
 	data.NetworkConfig.DedicatedStorage = types.BoolValue(dedicatedStorage)
-	data.NetworkConfig.DpuHbn = types.BoolValue(dpuHbn)
+	// dpu_hbn is Computed: store what was sent (NICo turns it on).
+	data.NetworkConfig.DpuHbn = types.BoolValue(in.DpuHbn)
 	data.NetworkConfig.IsVxlanFabric = types.BoolValue(in.IsVxlanFabric)
 	data.NetworkConfig.StorageTenantAware = types.BoolValue(in.StorageTenantAware)
 	data.NetworkConfig.EwTenantAware = types.BoolValue(sendEwTenantAware)

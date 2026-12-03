@@ -17,11 +17,22 @@ import (
 
 const (
 	fabricTypeSpX13 = "NVIDIA SpX RA 1.3"
+	// fabricTypeSpX is the type the ONES UI gives new NVIDIA SpX RA fabrics: FM
+	// picks the RA version (2.1 / 2.3.1) from the switches' Cumulus version.
+	fabricTypeSpX = "NVIDIA SpX RA"
+	// fabricTypeSpX21 is the versioned type older fabrics hold. Still accepted
+	// so existing configurations keep working; it behaves like fabricTypeSpX.
 	fabricTypeSpX21 = "NVIDIA SpX RA 2.1"
 	fabricTypeAviz  = "Aviz RA 1.0"
 
 	networkTypeEthernet   = "ethernet"
 	networkTypeInfiniband = "infiniband"
+
+	// Who configures the E-W switches (addFabricData ewConfigManager).
+	ewConfigManagerOnes = "ONES"
+	ewConfigManagerNvcm = "NVCM"
+
+	nodeTypeVeraRubin = "vr_nvl72"
 
 	tenantControlOnes     = "ones"
 	tenantControlExternal = "external"
@@ -35,12 +46,48 @@ const (
 	spxGpuSubnet = "172"
 )
 
-// fabricNodeTypes lists the node_type values each fabric type's UI offers
-// (FabricSuConfig.jsx). SpX RA 1.3 isn't listed: its node types aren't
-// restricted here.
-var fabricNodeTypes = map[string][]string{
-	fabricTypeSpX21: {"b300_32", "b300_64", "gb300"},
-	fabricTypeAviz:  {"dgx", "b300_32", "b300_64", "gb200", "gb300"},
+// spxNodeTypes are the node_type values the ONES UI offers for NVIDIA SpX RA
+// (FabricSuConfig.jsx GPU_NODE_TYPE_OPTIONS, size-suffixed as the UI sends them).
+var spxNodeTypes = []string{"hgx_32", "hgx_64", "b300_32", "b300_64", "gb200", "gb300", "rtxpro_4", "rtxpro_8"}
+
+// avizNodeTypes adds Vera Rubin (offered on Aviz RA 1.0 only) and the legacy
+// "dgx" (the provider's default when node_type is unset, kept so existing
+// configurations still validate).
+var avizNodeTypes = append(append([]string{"dgx"}, spxNodeTypes...), nodeTypeVeraRubin)
+
+// isSpxRa is true for both NVIDIA SpX RA type strings (not RA 1.3), matching
+// ONES's isNvidiaSpxRa.
+func isSpxRa(fabricType string) bool {
+	return fabricType == fabricTypeSpX || fabricType == fabricTypeSpX21
+}
+
+// allowedNodeTypes lists the node_type values each fabric type's UI offers.
+// ok is false for SpX RA 1.3, whose node types aren't restricted here.
+func allowedNodeTypes(fabricType string) (list []string, ok bool) {
+	switch {
+	case isSpxRa(fabricType):
+		return spxNodeTypes, true
+	case fabricType == fabricTypeAviz:
+		return avizNodeTypes, true
+	}
+	return nil, false
+}
+
+// nvcmNodeTypes are the node types FM lets NVCM configure (FabricNetwork.jsx
+// NVCM_NODE_TYPES; others get 400 NVCM_NODE_TYPE_NOT_SUPPORTED).
+var nvcmNodeTypes = []string{"dgx", "hgx_32", "hgx_64", "b300_32", "b300_64", "gb300"}
+
+// unsizedNodeTypes are radio values the UI only sends with a size suffix.
+var unsizedNodeTypes = map[string]string{
+	"b300":   `"b300_32" (32 nodes) or "b300_64" (64 nodes)`,
+	"hgx":    `"hgx_32" (32 nodes) or "hgx_64" (64 nodes)`,
+	"rtxpro": `"rtxpro_4" (4 GPUs per server) or "rtxpro_8" (8 GPUs per server)`,
+}
+
+// isEthernetOnlyNodeType: RTX Pro (SN5610, no UFM) and Vera Rubin (Spectrum-X
+// octal-plane) have no InfiniBand option in the UI.
+func isEthernetOnlyNodeType(nodeType string) bool {
+	return nodeType == "rtxpro_4" || nodeType == "rtxpro_8" || nodeType == nodeTypeVeraRubin
 }
 
 // fabricInput is the fabric configuration with defaults applied. setXxx flags
@@ -53,7 +100,7 @@ type fabricInput struct {
 	NumOfSUs    int
 	MaxNumOfSUs int
 	FlatHostMap map[string]string            // nil when RackHostMap is used
-	RackHostMap map[string]map[string]string // gb200/gb300 only
+	RackHostMap map[string]map[string]string // rack-scale node types only
 
 	TenantControl string
 
@@ -71,11 +118,19 @@ type fabricInput struct {
 	StartingSubnetStorage string
 	StartingSubnetTenants string
 	DpuHbn                bool
+	DpuHbnSet             bool
 
 	IsVxlanFabric         bool
 	IsVxlanFabricSet      bool
 	StorageTenantAware    bool
 	StorageTenantAwareSet bool
+
+	// NICo manages the DPUs (SpX RA, N-S). EwConfigManager is "" (= ONES) or
+	// "NVCM". Gateway is the external Aviz gateway on the border leafs.
+	NicoEnabled     bool
+	NicoEnabledSet  bool
+	EwConfigManager string
+	Gateway         bool
 }
 
 // fabricIssue is one validation error: Summary is the UI's message (or the
@@ -85,18 +140,48 @@ type fabricIssue struct {
 	Detail  string
 }
 
-func isRackNodeType(nodeType string) bool { return nodeType == "gb200" || nodeType == "gb300" }
-
-func racksPerSu(nodeType string) int {
-	if nodeType == "gb300" {
-		return 3
-	}
-	return 2
+// isRackNodeType: NVL72-style node types whose hostMap is per-rack (ONES
+// RACK_SCALE_NODE_TYPES).
+func isRackNodeType(nodeType string) bool {
+	return nodeType == "gb200" || nodeType == "gb300" || nodeType == nodeTypeVeraRubin
 }
 
-// maxSusFor mirrors FabricSuConfig.jsx: 16 SUs for 64-node B300 SUs, else 32.
+// racksPerSu mirrors FabricSuConfig.jsx getRacksPerSu. SpX RA GB300 lets the
+// user pick 2 or 3 racks; the UI reads the choice back from the number of rack
+// keys in SU 0, and so does the provider (spxGb300Racks).
+func (in *fabricInput) racksPerSu() int {
+	switch {
+	case in.NodeType == nodeTypeVeraRubin:
+		return 14
+	case in.NodeType != "gb300":
+		return 2
+	case isSpxRa(in.Type):
+		return in.spxGb300Racks()
+	}
+	return 3
+}
+
+// spxGb300Racks is 2 when SU 0 of rack_host_map has exactly two rack keys,
+// else 3 (the UI default).
+func (in *fabricInput) spxGb300Racks() int {
+	n := 0
+	for name := range in.RackHostMap["0"] {
+		if strings.HasPrefix(name, "rack") {
+			n++
+		}
+	}
+	if n == 2 {
+		return 2
+	}
+	return 3
+}
+
+// maxSusFor mirrors FabricSuConfig.jsx getMaxSu.
 func maxSusFor(nodeType string) int {
-	if nodeType == "b300_64" {
+	switch nodeType {
+	case nodeTypeVeraRubin:
+		return 128
+	case "b300_64", "hgx_64":
 		return 16
 	}
 	return 32
@@ -104,7 +189,7 @@ func maxSusFor(nodeType string) int {
 
 // maxHostsPerSuFor mirrors FabricSuConfig.jsx isHostMapComplete.
 func maxHostsPerSuFor(nodeType string) int {
-	if nodeType == "b300_64" {
+	if nodeType == "b300_64" || nodeType == "hgx_64" {
 		return 64
 	}
 	return 32
@@ -112,17 +197,24 @@ func maxHostsPerSuFor(nodeType string) int {
 
 const maxNodesPerRack = 18
 
-// suSizeFor is the addFabricData suSize field for B300: the UI derives it from
-// the "Size per SU" radio, which node_type already encodes. Without it the
-// backend (B300Strategy._resolveSuSize) builds every B300 fabric as 32-node SUs.
+// suSizeFor is the addFabricData suSize field for B300 and H100: the UI derives
+// it from the "Size per SU" radio, which node_type already encodes. Without it
+// the backend (B300Strategy/H100Strategy._resolveSuSize) builds every fabric
+// as 32-node SUs.
 func suSizeFor(nodeType string) int {
 	switch nodeType {
-	case "b300_32":
+	case "b300_32", "hgx_32":
 		return 32
-	case "b300_64":
+	case "b300_64", "hgx_64":
 		return 64
 	}
 	return 0
+}
+
+// isNvcmAvailable mirrors FabricNetwork.jsx isEwNvcmAvailable.
+func (in *fabricInput) isNvcmAvailable() bool {
+	return isSpxRa(in.Type) && in.EnableEW && in.NetworkType == networkTypeEthernet &&
+		containsString(nvcmNodeTypes, in.NodeType)
 }
 
 // applyForcedDefaults fills in values the UI fixes for the given choices, when
@@ -130,16 +222,26 @@ func suSizeFor(nodeType string) int {
 // validate can report them.
 func (in *fabricInput) applyForcedDefaults() {
 	if !in.NetworkTypeSet {
-		// FabricNetwork.jsx: GB200 is forced to InfiniBand (isGB200AvizRa and the
-		// E-W checkbox handler); SpX RA 2.1 is forced to Ethernet.
-		if in.NodeType == "gb200" && in.Type != fabricTypeSpX21 {
+		// FabricNetwork.jsx: a new Aviz RA GB200 fabric defaults to InfiniBand
+		// (isGB200AvizRa); SpX RA GB200 and every other node type default to
+		// Ethernet.
+		if in.NodeType == "gb200" && !isSpxRa(in.Type) {
 			in.NetworkType = networkTypeInfiniband
 		} else {
 			in.NetworkType = networkTypeEthernet
 		}
 	}
-	if in.Type == fabricTypeSpX21 && in.EnableEW && strings.TrimSpace(in.StartingSubnetGpu) == "" {
+	// SpX RA fixes the GPU subnet at 172 for Ethernet E-W.
+	if isSpxRa(in.Type) && in.EnableEW && in.NetworkType == networkTypeEthernet && strings.TrimSpace(in.StartingSubnetGpu) == "" {
 		in.StartingSubnetGpu = spxGpuSubnet
+	}
+	// handleNvcmChange: ticking NVCM with N-S on also ticks NICo.
+	if in.EwConfigManager == ewConfigManagerNvcm && in.isNvcmAvailable() && in.EnableNS && !in.NicoEnabledSet {
+		in.NicoEnabled = true
+	}
+	// handleNicoChange: NICo manages the DPUs, so it turns on DPU HBN (and so VXLAN).
+	if in.NicoEnabled && !in.DpuHbnSet {
+		in.DpuHbn = true
 	}
 	// handleOSChange: SONiC forces VXLAN + storage tenant aware, except on Aviz RA 1.0.
 	if in.EnableNS && in.NsOperatingSystem == "sonic" && in.Type != fabricTypeAviz {
@@ -154,6 +256,12 @@ func (in *fabricInput) applyForcedDefaults() {
 	if in.DpuHbn && !in.IsVxlanFabricSet {
 		in.IsVxlanFabric = true
 	}
+	// getNsBgpMode: N-S defaults to unnumbered with DPU HBN (and so NICo), like
+	// the UI. An explicit "numbered" is still allowed for DPU HBN alone; validate
+	// rejects it for NICo.
+	if in.NsBgpMode == "" && in.EnableNS && in.DpuHbn {
+		in.NsBgpMode = nsBgpModeUnnumbered
+	}
 }
 
 // validate returns every problem found, so one plan shows them all.
@@ -164,13 +272,17 @@ func (in *fabricInput) validate() []fabricIssue {
 	}
 
 	// --- Node type (FabricSuConfig.jsx) ---
-	if in.NodeType == "b300" {
+	if sizes, ok := unsizedNodeTypes[in.NodeType]; ok {
 		add("Size per SU is required",
-			"su_config.node_type \"b300\" needs a size per SU: use \"b300_32\" (32 nodes) or \"b300_64\" (64 nodes).")
-	} else if allowed, ok := fabricNodeTypes[in.Type]; ok && !containsString(allowed, in.NodeType) {
+			"su_config.node_type %q needs a size: use %s.", in.NodeType, sizes)
+	} else if allowed, ok := allowedNodeTypes(in.Type); ok && !containsString(allowed, in.NodeType) {
+		hint := ""
+		if in.NodeType == nodeTypeVeraRubin {
+			hint = " Vera Rubin is only offered on \"" + fabricTypeAviz + "\"."
+		}
 		add("Unsupported node type",
-			"su_config.node_type %q is not offered for %q. Supported: %s (leave node_type unset for \"dgx\").",
-			in.NodeType, in.Type, strings.Join(allowed, ", "))
+			"su_config.node_type %q is not offered for %q. Supported: %s.%s",
+			in.NodeType, in.Type, strings.Join(allowed, ", "), hint)
 	}
 
 	// --- Number of SU / max SU ---
@@ -197,13 +309,11 @@ func (in *fabricInput) validate() []fabricIssue {
 			"network_config.network_type is set but enable_east_west_networking is false. Remove network_type or enable E-W.")
 	}
 	if in.EnableEW {
-		switch {
-		case in.Type == fabricTypeSpX21 && in.NetworkType != networkTypeEthernet:
+		// SpX RA and Aviz RA offer Ethernet and InfiniBand for every node type
+		// except RTX Pro and Vera Rubin (FabricNetwork.jsx showBothNetworkTypes).
+		if isEthernetOnlyNodeType(in.NodeType) && in.NetworkType != networkTypeEthernet {
 			add("Unsupported network type",
-				"network_config.network_type must be \"ethernet\" for %q: the UI only offers Ethernet E-W.", in.Type)
-		case in.NodeType == "gb200" && in.NetworkType != networkTypeInfiniband:
-			add("Unsupported network type",
-				"network_config.network_type must be \"infiniband\" for node_type \"gb200\": the UI forces InfiniBand with NVLink scale-up.")
+				"network_config.network_type must be \"ethernet\" for node_type %q: the UI only offers Ethernet E-W for it.", in.NodeType)
 		}
 		if in.NetworkType == networkTypeInfiniband {
 			if strings.TrimSpace(in.StartingSubnetGpu) != "" {
@@ -220,7 +330,7 @@ func (in *fabricInput) validate() []fabricIssue {
 					"network_config.starting_subnet_gpu is required when enable_east_west_networking is true and network_type is \"ethernet\".")
 			} else if msg := validateGpuOctet(in.StartingSubnetGpu); msg != "" {
 				add(msg, "network_config.starting_subnet_gpu is %q.", in.StartingSubnetGpu)
-			} else if in.Type == fabricTypeSpX21 && strings.TrimSpace(in.StartingSubnetGpu) != spxGpuSubnet {
+			} else if isSpxRa(in.Type) && strings.TrimSpace(in.StartingSubnetGpu) != spxGpuSubnet {
 				add("GPU subnet is fixed to 172",
 					"network_config.starting_subnet_gpu must be \"172\" (or unset) for %q; the UI fixes it.", in.Type)
 			}
@@ -244,7 +354,7 @@ func (in *fabricInput) validate() []fabricIssue {
 		}
 		if in.DedicatedStorage {
 			if isRackNodeType(in.NodeType) {
-				add("Dedicated Storage Network is not supported for GB200/GB300",
+				add("Dedicated Storage Network is not supported for GB200/GB300/Vera Rubin",
 					"network_config.dedicated_storage must be false for node_type %q (the UI disables the switch).", in.NodeType)
 			}
 			if strings.TrimSpace(in.StartingSubnetStorage) == "" {
@@ -297,8 +407,56 @@ func (in *fabricInput) validate() []fabricIssue {
 			"network_config.is_vxlan_fabric must be true (or unset) when dpu_hbn is true; the UI forces VXLAN.")
 	}
 
+	// --- NICo / NVCM / Gateway (FabricNetwork.jsx) ---
+	issues = append(issues, in.validateIntegrations()...)
+
 	// --- Overlapping subnets (FabricNetwork.jsx findNetworkConflicts) ---
 	issues = append(issues, in.validateOverlaps()...)
+	return issues
+}
+
+func (in *fabricInput) validateIntegrations() []fabricIssue {
+	var issues []fabricIssue
+	add := func(summary, detail string, args ...any) {
+		issues = append(issues, fabricIssue{Summary: summary, Detail: fmt.Sprintf(detail, args...)})
+	}
+
+	if in.NicoEnabled {
+		if !isSpxRa(in.Type) {
+			add("NICo is only available for NVIDIA SpX RA",
+				"network_config.nico_enabled is true but type is %q; the UI only offers NICo on %q.", in.Type, fabricTypeSpX)
+		}
+		if !in.EnableNS {
+			add("NICo requires N-S networking",
+				"network_config.nico_enabled is true but enable_north_south_networking is false; NICo is chosen in the N-S section.")
+		}
+		if !in.DpuHbn {
+			add("NICo requires DPU HBN",
+				"network_config.dpu_hbn must be true (or unset) when nico_enabled is true; NICo manages the DPUs.")
+		}
+		if in.NsBgpMode == nsBgpModeNumbered {
+			add("NICo requires BGP unnumbered",
+				"network_config.ns_bgp_mode must be \"unnumbered\" (or unset) when nico_enabled is true; the UI forces it.")
+		}
+	}
+
+	switch in.EwConfigManager {
+	case "", ewConfigManagerOnes:
+	case ewConfigManagerNvcm:
+		if !in.isNvcmAvailable() {
+			add("NVCM is not available for this fabric",
+				"network_config.ew_config_manager = \"NVCM\" needs type %q, Ethernet E-W networking (enable_east_west_networking = true, network_type = \"ethernet\") and node_type one of %s; got type %q, node_type %q, E-W %t/%s.",
+				fabricTypeSpX, strings.Join(nvcmNodeTypes, ", "), in.Type, in.NodeType, in.EnableEW, in.NetworkType)
+		}
+	default:
+		add("Unsupported E-W config manager",
+			"network_config.ew_config_manager is %q; supported values are %q (default) and %q.", in.EwConfigManager, ewConfigManagerOnes, ewConfigManagerNvcm)
+	}
+
+	if in.Gateway && !in.EnableNS {
+		add("Aviz Gateway requires N-S networking",
+			"network_config.gateway is true but enable_north_south_networking is false; the gateway is cabled to the N-S border leafs.")
+	}
 	return issues
 }
 
@@ -308,15 +466,16 @@ func (in *fabricInput) validateHosts() []fabricIssue {
 		issues = append(issues, fabricIssue{Summary: summary, Detail: fmt.Sprintf(detail, args...)})
 	}
 
+	racks := in.racksPerSu()
 	if isRackNodeType(in.NodeType) {
 		if in.RackHostMap == nil {
 			add("Racks/Nodes per SU are required",
 				"su_config.rack_host_map is required for node_type %q (%d racks per SU, e.g. {\"0\" = {%s}}). A flat hosts_per_su/host_map count is applied to every rack, giving %d times the hosts.",
-				in.NodeType, racksPerSu(in.NodeType), exampleRacks(racksPerSu(in.NodeType)), racksPerSu(in.NodeType))
+				in.NodeType, racks, exampleRacks(racks), racks)
 			return issues
 		}
 	} else if in.RackHostMap != nil {
-		add("rack_host_map is only for GB200/GB300",
+		add("rack_host_map is only for GB200/GB300/Vera Rubin",
 			"su_config.rack_host_map is set but node_type is %q. Use hosts_per_su/host_map instead.", in.NodeType)
 		return issues
 	}
@@ -339,24 +498,24 @@ func (in *fabricInput) validateHosts() []fabricIssue {
 		}
 	}
 
-	for i := 0; i < in.NumOfSUs && i < 64; i++ {
+	for i := 0; i < in.NumOfSUs && i < 128; i++ {
 		su := strconv.Itoa(i)
 		if in.RackHostMap != nil {
-			racks, ok := in.RackHostMap[su]
+			suRacks, ok := in.RackHostMap[su]
 			if !ok {
 				add("Racks/Nodes must be specified for every SU", "su_config.rack_host_map has no entry for SU %s.", su)
 				continue
 			}
-			n := racksPerSu(in.NodeType)
-			for name := range racks {
+			n := racks
+			for name := range suRacks {
 				r, err := strconv.Atoi(strings.TrimPrefix(name, "rack"))
 				if !strings.HasPrefix(name, "rack") || err != nil || r < 1 || r > n {
 					add(fmt.Sprintf("%s has %d racks per SU", strings.ToUpper(in.NodeType), n),
-						"su_config.rack_host_map SU %s has rack %q; use rack1..rack%d.", su, name, n)
+						"su_config.rack_host_map SU %s has rack %q; use rack1..rack%d.%s", su, name, n, in.rackCountHint())
 				}
 			}
 			for r := 1; r <= n; r++ {
-				v, ok := racks[fmt.Sprintf("rack%d", r)]
+				v, ok := suRacks[fmt.Sprintf("rack%d", r)]
 				if !ok {
 					add("Racks/Nodes must be specified for every rack", "su_config.rack_host_map SU %s is missing rack%d.", su, r)
 					continue
@@ -517,6 +676,14 @@ func validateCount(v string, max int) string {
 	return ""
 }
 
+// rackCountHint explains how SpX RA GB300's rack count is chosen.
+func (in *fabricInput) rackCountHint() string {
+	if in.NodeType == "gb300" && isSpxRa(in.Type) {
+		return " On NVIDIA SpX RA, GB300 SUs have 2 or 3 racks: the count in SU 0 sets it for every SU."
+	}
+	return ""
+}
+
 func exampleRacks(n int) string {
 	parts := make([]string, 0, n)
 	for r := 1; r <= n; r++ {
@@ -537,10 +704,11 @@ func containsString(list []string, s string) bool {
 // gpuScaleModeFor mirrors FabricNetwork.jsx handleSubmit: the E-W mode stored
 // on the fabric, and whether NVLink scale-up applies. ONES reads gpuScaleMode
 // back when the fabric is reopened, and only loads the NMXC (NVLink) GPU
-// inventory when it contains SCALE_UP.
-func gpuScaleModeFor(fabricType, nodeType, networkType string, enableEW bool) (string, bool) {
-	scaleUp := (isRackNodeType(nodeType) && networkType == networkTypeInfiniband) ||
-		(fabricType == fabricTypeSpX21 && nodeType == "gb300" && networkType == networkTypeEthernet)
+// inventory when it contains SCALE_UP. Rack-scale nodes (GB200, GB300, Vera
+// Rubin) always scale up over NVLink, on Ethernet or InfiniBand E-W
+// (effectiveScaleUpNvLink).
+func gpuScaleModeFor(nodeType, networkType string, enableEW bool) (string, bool) {
+	scaleUp := isRackNodeType(nodeType)
 	switch {
 	case !enableEW:
 		return "SCALE_NONE", scaleUp

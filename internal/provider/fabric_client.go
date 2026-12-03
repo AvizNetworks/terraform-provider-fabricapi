@@ -7,8 +7,12 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 )
+
+// addFabricDataMu serializes addFabricData calls; see CreateFabricData.
+var addFabricDataMu sync.Mutex
 
 // This file holds every client method for the ONES UI "config" service
 // (addFabricData, deploy sequence, etc.) — split out from client.go, which
@@ -81,7 +85,7 @@ type FabricDataRequest struct {
 	NumOfSUs    int    `json:"numOfSus"`
 	MaxNumOfSUs int    `json:"maxNumOfSus"`
 	// HostMap's per-SU value is a flat host count (string) for every node type
-	// except gb200/gb300, where the UI and topologySevice.generate_host_node_names
+	// except gb200/gb300/vr_nvl72, where the UI and topologySevice.generate_host_node_names
 	// both require a nested rack->count object instead (e.g. {"0": {"rack1": "5",
 	// "rack2": "6", "rack3": "4"}}) to produce rack-based hostnames; any other
 	// shape there silently falls through to generic hgx-suXX-hYY naming. `any`
@@ -170,6 +174,25 @@ type FabricDataRequest struct {
 	Dedicated      bool   `json:"dedicated"`
 	EwTenantAware  bool   `json:"ewTenantAware"`
 	DeploymentType string `json:"deploymentType"`
+
+	// Fields added for the GB200/H100/Vera Rubin RA work (ONES-APPS GFX-5989).
+	// All omitempty, so a configuration that doesn't use them sends exactly
+	// what it did before, and older ONES builds see no new fields.
+	//   - IsDPUFabric: the UI sends it equal to dpuHbn; FM's fabric record
+	//     (isDPUFabric), which NICo needs.
+	//   - NicoEnabled: NICo manages the DPUs (FM fabrics.nico_enabled).
+	//   - EwConfigManager: "NVCM" when NVCM configures the E-W switches. Left
+	//     out for ONES, as the UI does on create.
+	//   - Gateway/IsGatewayFabric/BorderLeafGatewayMode/GatewayWriterMode: the
+	//     external Aviz gateway. ONES reads `gateway` to add it to the YAML and
+	//     inventory; FM stores the rest. The UI sends all four together.
+	IsDPUFabric           bool   `json:"isDPUFabric,omitempty"`
+	NicoEnabled           bool   `json:"nicoEnabled,omitempty"`
+	EwConfigManager       string `json:"ewConfigManager,omitempty"`
+	Gateway               bool   `json:"gateway,omitempty"`
+	IsGatewayFabric       bool   `json:"isGatewayFabric,omitempty"`
+	BorderLeafGatewayMode bool   `json:"borderLeafGatewayMode,omitempty"`
+	GatewayWriterMode     string `json:"gatewayWriterMode,omitempty"`
 }
 
 // rawTokenHeaderValue strips any "Bearer "/"bearer " prefix so the token is sent
@@ -188,6 +211,13 @@ func rawTokenHeaderValue(token string) string {
 // (via ensureToken) but sends the raw token in Authorization, without the "Bearer "
 // prefix used by every other Fabric API call in this client.
 func (c *APIClient) CreateFabricData(ctx context.Context, reqBody FabricDataRequest) (string, error) {
+	// ONES generates the topology in a shared TopologyController context, so
+	// two addFabricData calls at once overwrite each other's topology (seen on
+	// ONES-APPS GFX-5989: a Vera Rubin fabric got a concurrent GB300 fabric's
+	// YAML). Terraform creates resources in parallel, so send one at a time.
+	// Package-level so provider aliases on the same ONES are covered too.
+	addFabricDataMu.Lock()
+	defer addFabricDataMu.Unlock()
 	return c.configRequestString(ctx, http.MethodPost, "/api/config/addFabricData", reqBody)
 }
 
