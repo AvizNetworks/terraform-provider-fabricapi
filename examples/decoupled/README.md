@@ -49,6 +49,7 @@ Each root keeps **its own** state file. Reuse the same `-state=...` path when co
 | `09-network-policy` | `states/e2e_network_policy.tfstate` | Resource — destroy deletes the policy and its device config |
 | `10-webhooks` | `states/e2e_webhooks.tfstate` | Resources — destroy deletes the registrations |
 | `11-ipam` | `states/e2e_ipam.tfstate` | Resource — destroy turns IPAM off |
+| `14-vlan` | `states/e2e_vlan.tfstate` | Resource — destroy removes the member ports, then deletes the VLAN |
 | `12-dhcp` | `states/e2e_dhcp.tfstate` | Data source + action resources — destroy is state-only |
 | `13-rail-cidrpools` | `states/e2e_rails.tfstate` | **Data sources only** — refreshed each apply; no destroy needed |
 
@@ -521,6 +522,7 @@ All of these calls are synchronous (no `prefer`/operation polling). Network poli
 | `11-ipam` | `fabricapi_ipam_config`, data `fabricapi_ipam_config`, `fabricapi_tenant_ip_addresses`, `fabricapi_server_ip_addresses`, `fabricapi_tenant_compute_ip` | External fabric; address lookups need tenants with allotted servers |
 | `12-dhcp` | data `fabricapi_tenant_dhcp`, `fabricapi_dhcp_reconcile`, `fabricapi_tenant_dhcp_retry` | IPAM in DHCP mode, Kea server |
 | `13-rail-cidrpools` | data `fabricapi_rail_cidr_pools`, `fabricapi_rail_cidr_pool` | SpectrumX fabric with L3 East-West rails |
+| `14-vlan` | `fabricapi_vlan`, `fabricapi_vlan_member`, data `fabricapi_vlans` | A switch Fabric Manager manages (Cumulus Linux, Arista EOS or SONiC), reachable and not in config drift |
 
 ## 09 - Network policy
 
@@ -808,6 +810,36 @@ terraform -chdir=examples/decoupled/07-vf-assign destroy -auto-approve \
   -var="vf_id=vf4" \
   -var="tenant_name=Blue" \
   -var="prefer=respond-sync"
+```
+
+### 14-vlan — VLAN and member ports on one switch
+
+`fabricapi_vlan` creates a VLAN (`POST /netops/{ip}`, action `vlan`) and `fabricapi_vlan_member` manages its tagged (`trunk`) or untagged (`access`) ports (action `vlanmember`), on Cumulus Linux, Arista EOS and SONiC alike. `fabricapi_vlans` reads what the switch itself reports (`GET /netops/{ip}/vlans`).
+
+- Every operation is idempotent: creating an existing VLAN or adding a port that is already a member changes nothing, so a repeat `apply` is a no-op.
+- Changing `ports` adds and removes only the difference. Ports that join the VLAN outside Terraform are ignored; set `exclusive = true` to make the list complete and have them removed (they show as drift).
+- A port that left the VLAN outside Terraform shows as drift and is added back. A VLAN deleted outside Terraform is created again.
+- Fabric Manager refuses what it cannot apply as asked, and the error names the switch and the reason: a VLAN or port the switch does not have, a routed port, a VLAN still used by ports or an SVI, and on EOS a port that would be both access and trunk. A refusal changes nothing on the switch.
+- Name ports as the switch does (`Ethernet1` / `PortChannel10` on SONiC, `Ethernet1` / `Port-Channel10` on EOS, `swp1` / `bond1` on Cumulus); a bare number is the front panel port of that number.
+- Destroy removes the member ports, then deletes the VLAN. Put the member resources after the VLAN (as the example does) so Terraform orders this correctly.
+- Import: `terraform import fabricapi_vlan.this <device_ip>/<vlan_id>` and `terraform import 'fabricapi_vlan_member.trunk[0]' <device_ip>/<vlan_id>/<trunk|access>`.
+- Point `endpoint` at Fabric Manager directly (e.g. `https://<ones-host>:8443`), as for the other 4.4 resources.
+
+```bash
+mkdir -p examples/decoupled/14-vlan/states
+terraform -chdir=examples/decoupled/14-vlan apply -auto-approve \
+  -state=states/e2e_vlan.tfstate \
+  -var="device_ip=10.4.5.20" -var="vlan_id=100" \
+  -var='trunk_ports=["Ethernet1","Ethernet2"]' -var='access_ports=["Ethernet3"]'
+
+# Update the member list
+terraform -chdir=examples/decoupled/14-vlan apply -auto-approve \
+  -state=states/e2e_vlan.tfstate \
+  -var="device_ip=10.4.5.20" -var="vlan_id=100" \
+  -var='trunk_ports=["Ethernet2","Ethernet4"]' -var='access_ports=["Ethernet3"]'
+
+terraform -chdir=examples/decoupled/14-vlan destroy -auto-approve -state=states/e2e_vlan.tfstate \
+  -var="device_ip=10.4.5.20"
 ```
 
 ---
