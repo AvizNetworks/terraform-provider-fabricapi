@@ -270,7 +270,7 @@ func TestVlanMemberResource_RefusalsAreReported(t *testing.T) {
 		Steps: []tfresource.TestStep{
 			{
 				Config:      vlanMemberConfig(f, "trunk", false, "Ethernet1", "Ethernet99"),
-				ExpectError: regexp.MustCompile(`No such port on the switch`),
+				ExpectError: regexp.MustCompile(`No such port\s+on\s+the\s+switch`),
 			},
 		},
 	})
