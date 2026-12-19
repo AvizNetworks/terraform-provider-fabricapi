@@ -151,6 +151,17 @@ type FabricDataRequest struct {
 	// forward it to FM. BGP_U is fabric-wide in ONES, so it affects E-W too.
 	NsBgpMode string `json:"nsBgpMode,omitempty"`
 
+	// Aviz gateway (GFX-6700), as the ONES UI sends it (FabricNetwork.jsx):
+	// BorderLeafGatewayMode and GatewayWriterMode are stored on the fabric
+	// record (ONES or EXTERNAL: who configures the gateway); GatewaySection
+	// ("gateway") only tells ONES to generate the YAML Gateway section, which
+	// it does for an ONES-managed gateway. All omitted without a gateway.
+	IsGatewayFabric       bool   `json:"isGatewayFabric,omitempty"`
+	BorderLeafGatewayMode *bool  `json:"borderLeafGatewayMode,omitempty"`
+	GatewayWriterMode     string `json:"gatewayWriterMode,omitempty"`
+	HaMode                string `json:"haMode,omitempty"`
+	GatewaySection        bool   `json:"gateway,omitempty"`
+
 	// Fields the ONES UI sends that the backend stores on the fabric record and
 	// reads back later (FabricNetwork.jsx handleSubmit / edit mode). All are
 	// derived by the provider, not set directly:
