@@ -30,6 +30,9 @@ network_config = {
   # starting_subnet_cpu           = "10.2"    # required when enable_north_south_networking is true
   # dedicated_storage             = true      # optional; requires starting_subnet_storage
   # starting_subnet_storage       = "10.3"
+
+  # Aviz gateway on the border leafs (needs N-S networking):
+  # gateway                       = true
 }
 
 # Set to true to also push the generated config to real switches and mark the fabric

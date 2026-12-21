@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
@@ -79,6 +80,7 @@ type FabricNetworkConfigModel struct {
 	DpuHbn                     types.Bool   `tfsdk:"dpu_hbn"`
 	IsVxlanFabric              types.Bool   `tfsdk:"is_vxlan_fabric"`
 	StorageTenantAware         types.Bool   `tfsdk:"storage_tenant_aware"`
+	Gateway                    types.Bool   `tfsdk:"gateway"`
 }
 
 type FabricResourceModel struct {
@@ -326,6 +328,12 @@ func (r *FabricResource) Schema(ctx context.Context, req resource.SchemaRequest,
 							boolplanmodifier.UseStateForUnknown(),
 						},
 					},
+					// Optional only, like ns_bgp_mode: network_config RequiresReplace, so a
+					// computed default would plan a destroy/recreate of every existing fabric.
+					"gateway": schema.BoolAttribute{
+						MarkdownDescription: "Attach an Aviz gateway to the border leafs, matching the ONES UI's \"Aviz Gateway\" option. ONES (Fabric Manager) always configures it, from the Gateway section ONES generates into the fabric YAML. Requires `enable_north_south_networking = true`. Sent to ONES as `borderLeafGatewayMode`. Unset means no gateway.",
+						Optional:            true,
+					},
 				},
 			},
 			"id": schema.StringAttribute{
@@ -363,8 +371,9 @@ func (r *FabricResource) ValidateConfig(ctx context.Context, req resource.Valida
 		return
 	}
 	attrs := networkConfig.Attributes()
-	mode, _ := attrs["ns_bgp_mode"].(types.String)
 	enableNS, _ := attrs["enable_north_south_networking"].(types.Bool)
+	validateGatewayConfig(attrs, enableNS, resp)
+	mode, _ := attrs["ns_bgp_mode"].(types.String)
 	if mode.IsNull() || mode.IsUnknown() || mode.ValueString() != nsBgpModeUnnumbered || enableNS.IsUnknown() {
 		return
 	}
@@ -374,6 +383,24 @@ func (r *FabricResource) ValidateConfig(ctx context.Context, req resource.Valida
 			path.Root("network_config").AtName("ns_bgp_mode"),
 			"BGP unnumbered requires N-S networking",
 			"network_config.ns_bgp_mode is \"unnumbered\" but enable_north_south_networking is false. Enable N-S networking or remove ns_bgp_mode.",
+		)
+	}
+}
+
+// validateGatewayConfig is the plan-time half of the gateway checks in
+// validate(): the gateway only with N-S networking (it is cabled to the border
+// leafs). Unknown values are skipped.
+func validateGatewayConfig(attrs map[string]attr.Value, enableNS types.Bool, resp *resource.ValidateConfigResponse) {
+	gateway, _ := attrs["gateway"].(types.Bool)
+	if gateway.IsUnknown() {
+		return
+	}
+	gatewayOn := !gateway.IsNull() && gateway.ValueBool()
+	if gatewayOn && !enableNS.IsUnknown() && !enableNS.ValueBool() {
+		resp.Diagnostics.AddAttributeError(
+			path.Root("network_config").AtName("gateway"),
+			"The Aviz gateway requires N-S networking",
+			"network_config.gateway is true but enable_north_south_networking is false. The gateway is cabled to the border leafs, which exist only with N-S networking.",
 		)
 	}
 }
@@ -434,6 +461,7 @@ func (r *FabricResource) Create(ctx context.Context, req resource.CreateRequest,
 	if storageTenantAwareSet {
 		storageTenantAware = data.NetworkConfig.StorageTenantAware.ValueBool()
 	}
+	gateway := !data.NetworkConfig.Gateway.IsNull() && !data.NetworkConfig.Gateway.IsUnknown() && data.NetworkConfig.Gateway.ValueBool()
 	tenantControl := tenantControlOnes
 	if !data.SuConfig.TenantControl.IsNull() && !data.SuConfig.TenantControl.IsUnknown() && strings.TrimSpace(data.SuConfig.TenantControl.ValueString()) != "" {
 		tenantControl = data.SuConfig.TenantControl.ValueString()
@@ -536,6 +564,7 @@ func (r *FabricResource) Create(ctx context.Context, req resource.CreateRequest,
 		IsVxlanFabricSet:      isVxlanFabricSet,
 		StorageTenantAware:    storageTenantAware,
 		StorageTenantAwareSet: storageTenantAwareSet,
+		Gateway:               gateway,
 	}
 	in.applyForcedDefaults()
 	// Error summaries match the ONES UI's own validation messages
@@ -568,6 +597,19 @@ func (r *FabricResource) Create(ctx context.Context, req resource.CreateRequest,
 	sendNsBgpMode := ""
 	if in.NsBgpMode == nsBgpModeUnnumbered {
 		sendNsBgpMode = nsBgpModeUnnumbered
+	}
+
+	// Gateway (GFX-6700): sent the way the ONES UI sends it. An Aviz gateway is
+	// always configured by ONES, from the Gateway section ONES generates into the
+	// YAML. All omitted without a gateway, so other requests are unchanged.
+	var sendBorderLeafGatewayMode *bool
+	sendHaMode := ""
+	sendGatewaySection := false
+	if in.Gateway {
+		on := true
+		sendBorderLeafGatewayMode = &on
+		sendHaMode = "active-standby"
+		sendGatewaySection = true
 	}
 
 	reqBody := FabricDataRequest{
@@ -606,6 +648,11 @@ func (r *FabricResource) Create(ctx context.Context, req resource.CreateRequest,
 		IsVxlanFabric:      in.IsVxlanFabric,
 		StorageTenantAware: in.StorageTenantAware,
 		NsBgpMode:          sendNsBgpMode,
+
+		IsGatewayFabric:       in.Gateway,
+		BorderLeafGatewayMode: sendBorderLeafGatewayMode,
+		HaMode:                sendHaMode,
+		GatewaySection:        sendGatewaySection,
 
 		GpuScaleMode:   gpuScaleMode,
 		NetworkType:    wireNetworkType(in.NetworkType),

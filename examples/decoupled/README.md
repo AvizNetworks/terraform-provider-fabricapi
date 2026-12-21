@@ -418,6 +418,7 @@ Notes:
     ns_bgp_mode                   = "unnumbered"
   }
   ```
+- Aviz gateway: `network_config.gateway = true` attaches an Aviz gateway to the border leafs (the ONES UI's "Aviz Gateway" option; requires `enable_north_south_networking = true`). ONES (Fabric Manager) always configures it, from the `Gateway` section ONES generates into the fabric YAML. It is stored on the fabric (`borderLeafGatewayMode`), the same as the UI does, so the deploy needs no extra call. Changing it replaces the fabric, like every other `network_config` input.
 - E-W technology: `network_config.network_type` is `"ethernet"` (default) or `"infiniband"` (gb200 defaults to and only allows InfiniBand; SpX RA 2.1 only allows Ethernet). InfiniBand takes no `starting_subnet_gpu`. The provider derives `gpuScaleMode` from this and `node_type` the same way the UI does.
 - There is no known GET endpoint reporting `fabricapi_fabric`'s own state, so its Read is a best-effort no-op. Same for `fabricapi_fabric_deploy`.
 - `terraform destroy` on `fabricapi_fabric` always calls the delete API (unconditional, like `fabricapi_tenant`). `fabricapi_fabric_deploy` has no known "undeploy" API, so its destroy only removes it from Terraform state — the fabric stays Deployed in ONES.

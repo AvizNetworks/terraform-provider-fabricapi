@@ -89,6 +89,9 @@ variable "network_config" {
       - storage_tenant_aware: whether storage NICs participate in tenant isolation, matching the
         ONES UI's "Tenant aware (Storage)" Yes/No toggle. Defaults to false if unset (forced to
         true for SONiC N-S on fabric types other than Aviz RA 1.0).
+      - gateway: attach an Aviz gateway to the border leafs, the ONES UI's "Aviz Gateway"
+        option. ONES always configures it. Requires enable_north_south_networking = true.
+        Unset means no gateway.
   EOT
   type = object({
     enable_east_west_networking   = optional(bool, true)
@@ -105,6 +108,7 @@ variable "network_config" {
     dpu_hbn                       = optional(bool, false)
     is_vxlan_fabric               = optional(bool)
     storage_tenant_aware          = optional(bool)
+    gateway                       = optional(bool)
   })
 
   validation {
@@ -115,6 +119,11 @@ variable "network_config" {
   validation {
     condition     = var.network_config.ns_bgp_mode != "unnumbered" || var.network_config.enable_north_south_networking
     error_message = "network_config.ns_bgp_mode = \"unnumbered\" requires enable_north_south_networking = true."
+  }
+
+  validation {
+    condition     = var.network_config.gateway != true || var.network_config.enable_north_south_networking
+    error_message = "network_config.gateway = true requires enable_north_south_networking = true."
   }
 }
 

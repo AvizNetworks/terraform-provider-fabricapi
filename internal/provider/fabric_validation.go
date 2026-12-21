@@ -76,6 +76,8 @@ type fabricInput struct {
 	IsVxlanFabricSet      bool
 	StorageTenantAware    bool
 	StorageTenantAwareSet bool
+
+	Gateway bool
 }
 
 // fabricIssue is one validation error: Summary is the UI's message (or the
@@ -291,6 +293,11 @@ func (in *fabricInput) validate() []fabricIssue {
 	default:
 		add("Unsupported N-S BGP mode",
 			"network_config.ns_bgp_mode is %q; supported values are \"numbered\" (default) and \"unnumbered\".", in.NsBgpMode)
+	}
+	// --- Aviz gateway ---
+	if in.Gateway && !in.EnableNS {
+		add("The Aviz gateway requires N-S networking",
+			"network_config.gateway is true but enable_north_south_networking is false. The gateway is cabled to the border leafs, which exist only with N-S networking.")
 	}
 	if in.DpuHbn && in.IsVxlanFabricSet && !in.IsVxlanFabric {
 		add("VXLAN is required with DPU HBN",
