@@ -25,6 +25,7 @@ Terraform provider for managing Fabric API objects via standard Terraform workfl
 - **Network policy** (`fabricapi_network_policy`): allow traffic from a source (whole tenant or service endpoints) to a destination (POST/PATCH/DELETE `.../fabrics/{fabric}/networkpolicy`); Fabric Manager pushes the config to the devices before answering. Adding endpoints updates the policy in place; removing an endpoint, or changing a side's type/tenant/service, replaces it, since Fabric Manager can only add endpoints. Fabrics with External tenant control only; names are at most 24 characters
 - **Webhooks** (`fabricapi_webhook`, `fabricapi_fabric_webhook`, `fabricapi_tenant_webhook`): register where Fabric Manager POSTs event notifications — globally (`/webhooks`, optionally filtered by fabric/tenant names), per fabric (`fabric.deploy`/`fabric.delete`) or per tenant (`tenant.*`). A fabric or tenant holds at most one registration; the provider refuses to silently overwrite one it didn't create
 - **IPAM config** (`fabricapi_ipam_config`): turn IPAM on for a fabric in `static` or `dhcp` mode (PATCH `.../fabrics/{fabric}/ipam/config`); destroy turns it off. Fabrics with External tenant control only; changing `mode` replaces the resource
+- **VLAN** (`fabricapi_vlan`) and **VLAN members** (`fabricapi_vlan_member`): create a VLAN and manage its tagged (`trunk`) or untagged (`access`) member ports on one Cumulus Linux, Arista EOS or SONiC switch (POST `.../netops/{ip}`). Every operation is idempotent, so a repeat apply changes nothing; changing `ports` adds and removes only the difference. Ports that join the VLAN outside Terraform are ignored unless `exclusive = true`. Fabric Manager refuses a request it cannot apply as asked (missing VLAN or port, a VLAN still in use) and the error names the switch and the reason
 - **DHCP reconcile / retry** (`fabricapi_dhcp_reconcile`, `fabricapi_tenant_dhcp_retry`): re-apply the tenant DHCP subnets to the fabric's Kea server (POST `.../dhcp/reconcile`, `.../tenants/{tenant}/dhcp/retry`); action-style, re-run by changing `triggers`
 
 ### Data sources
@@ -36,6 +37,7 @@ Terraform provider for managing Fabric API objects via standard Terraform workfl
 - **Network policies** (`fabricapi_network_policies`): list a fabric's network policies
 - **Webhooks** (`fabricapi_webhooks`): list global webhook registrations
 - **IPAM config** (`fabricapi_ipam_config`): read a fabric's IPAM mode and settings
+- **VLANs** (`fabricapi_vlans`): read a switch's VLANs and per-port VLAN membership (GET `.../netops/{ip}/vlans`)
 - **IPAM addresses** (`fabricapi_tenant_ip_addresses`, `fabricapi_server_ip_addresses`, `fabricapi_tenant_compute_ip`): a tenant's pool and allocations (all pages), every address a server holds, or one server's address within a tenant
 - **Tenant DHCP** (`fabricapi_tenant_dhcp`): a tenant's DHCP subnet, whether Kea is serving it, and its leases
 - **Rail CIDRPools** (`fabricapi_rail_cidr_pools`, `fabricapi_rail_cidr_pool`): the CIDRPool manifests for a SpectrumX fabric's East-West rails
@@ -59,6 +61,7 @@ The network policy, webhook, IPAM, DHCP and rail CIDRPool APIs (ONES 4.4) are se
   - `11-ipam`: turn IPAM on (static or DHCP) and read pools/addresses
   - `12-dhcp`: read a tenant's DHCP subnet and leases; reconcile/retry DHCP
   - `13-rail-cidrpools`: read the rail CIDRPool manifests (read-only)
+  - `14-vlan`: create a VLAN and manage its member ports on one switch
 
 - **State files**: each root keeps its own state; use one consistent `tenant_name` across those commands for the same tenant, new state filenames for a different tenant, and follow the guides for VPC peering cleanup. See **How state files relate to tenants** in `README.docker.md` or `README.make.md`.
 

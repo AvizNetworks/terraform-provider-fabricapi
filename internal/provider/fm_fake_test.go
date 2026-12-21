@@ -38,6 +38,7 @@ type fakeFM struct {
 	global   map[string]*WebhookRegistration
 	scoped   map[string]*WebhookRegistration // path -> registration
 	ipam     map[string]IpamConfig
+	netops   map[string]*fakeSwitch // device IP -> switch
 	nextID   int64
 
 	// Optional overrides: return this status/body for "METHOD path".
@@ -70,6 +71,7 @@ func newFakeFM(t *testing.T) *fakeFM {
 		global:    map[string]*WebhookRegistration{},
 		scoped:    map[string]*WebhookRegistration{},
 		ipam:      map[string]IpamConfig{},
+		netops:    map[string]*fakeSwitch{"10.1.1.1": newFakeSwitch("sonic", "Ethernet1", "Ethernet2", "Ethernet3", "Ethernet4")},
 		overrides: map[string]fakeResponse{},
 		tenantIPs: map[string][]IpamAllocation{},
 		leases:    map[string][]DhcpLease{},
@@ -158,6 +160,8 @@ func (f *fakeFM) serve(w http.ResponseWriter, r *http.Request) {
 
 	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
 	switch {
+	case parts[0] == "netops" && len(parts) >= 2:
+		f.serveNetOps(w, r, parts, raw)
 	case parts[0] == "webhooks":
 		f.serveGlobalWebhooks(w, r, parts, raw)
 	case len(parts) >= 3 && parts[0] == "fabrics" && parts[len(parts)-1] == "webhook":
