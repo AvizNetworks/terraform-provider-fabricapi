@@ -33,7 +33,6 @@ network_config = {
 
   # Aviz gateway on the border leafs (needs N-S networking):
   # gateway                       = true
-  # gateway_managed_by            = "ONES"    # default; or "EXTERNAL" (edge configurator, no Gateway section in the YAML)
 }
 
 # Set to true to also push the generated config to real switches and mark the fabric
