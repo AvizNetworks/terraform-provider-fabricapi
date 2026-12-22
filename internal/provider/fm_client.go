@@ -81,6 +81,23 @@ func parseFMError(status int, body []byte) *FMAPIError {
 	if out.Message == "" {
 		out.Message = apiErrorBody(body)
 	}
+	// A NetOps result carries each switch's own reason; the summary alone ("failed on 1 of 1
+	// switches") does not say why.
+	if devices, ok := m["devices"].([]any); ok {
+		var details []string
+		for _, d := range devices {
+			dm, _ := d.(map[string]any)
+			if ok, _ := dm["success"].(bool); ok {
+				continue
+			}
+			if msg := str(dm["message"]); msg != "" {
+				details = append(details, str(dm["ipAddress"])+": "+msg)
+			}
+		}
+		if len(details) > 0 {
+			out.Message = strings.TrimSpace(out.Message + " " + strings.Join(details, "; "))
+		}
+	}
 	return out
 }
 

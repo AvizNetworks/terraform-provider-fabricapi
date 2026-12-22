@@ -207,6 +207,8 @@ func (p *FabricAPIProvider) Resources(ctx context.Context) []func() resource.Res
 		NewNvcmConfigResource,
 		NewDhcpReconcileResource,
 		NewTenantDhcpRetryResource,
+		NewVlanResource,
+		NewVlanMemberResource,
 	}
 }
 
@@ -225,5 +227,6 @@ func (p *FabricAPIProvider) DataSources(ctx context.Context) []func() datasource
 		NewTenantDhcpDataSource,
 		NewRailCidrPoolsDataSource,
 		NewRailCidrPoolDataSource,
+		NewVlansDataSource,
 	}
 }
