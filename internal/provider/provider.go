@@ -209,6 +209,14 @@ func (p *FabricAPIProvider) Resources(ctx context.Context) []func() resource.Res
 		NewTenantDhcpRetryResource,
 		NewVlanResource,
 		NewVlanMemberResource,
+		NewNmxcDomainResource,
+		NewNmxcDomainActionResource,
+		NewTopologyCheckResource,
+		NewConfigDiffResource,
+		NewFabricInventoryResource,
+		NewFabricSettingsResource,
+		NewCableProfileGlobalResource,
+		NewCableProfileSwitchResource,
 	}
 }
 
@@ -228,5 +236,15 @@ func (p *FabricAPIProvider) DataSources(ctx context.Context) []func() datasource
 		NewRailCidrPoolsDataSource,
 		NewRailCidrPoolDataSource,
 		NewVlansDataSource,
+		NewNmxcDomainProbeDataSource,
+		NewNmxcInventoryDataSource,
+		NewUfmCredsValidateDataSource,
+		NewDay1ConfigStatusDataSource,
+		NewIntentValidationDataSource,
+		NewIntentDerivationLogsDataSource,
+		NewFabricInventoryDataSource,
+		NewFabricInventoryPortsDataSource,
+		NewFabricInventoryHostsDataSource,
+		NewSwitchPfcDataSource,
 	}
 }

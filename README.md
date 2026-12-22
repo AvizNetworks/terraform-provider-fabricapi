@@ -29,6 +29,13 @@ Terraform provider for managing Fabric API objects via standard Terraform workfl
 - **IPAM config** (`fabricapi_ipam_config`): turn IPAM on for a fabric in `static` or `dhcp` mode (PATCH `.../fabrics/{fabric}/ipam/config`); destroy turns it off. Fabrics with External tenant control only; changing `mode` replaces the resource
 - **VLAN** (`fabricapi_vlan`) and **VLAN members** (`fabricapi_vlan_member`): create a VLAN and manage its tagged (`trunk`) or untagged (`access`) member ports on one Cumulus Linux, Arista EOS or SONiC switch (POST `.../netops/{ip}`). Every operation is idempotent, so a repeat apply changes nothing; changing `ports` adds and removes only the difference. Ports that join the VLAN outside Terraform are ignored unless `exclusive = true`. Fabric Manager refuses a request it cannot apply as asked (missing VLAN or port, a VLAN still in use) and the error names the switch and the reason
 - **DHCP reconcile / retry** (`fabricapi_dhcp_reconcile`, `fabricapi_tenant_dhcp_retry`): re-apply the tenant DHCP subnets to the fabric's Kea server (POST `.../dhcp/reconcile`, `.../tenants/{tenant}/dhcp/retry`); action-style, re-run by changing `triggers`
+- **NMX-C domain** (`fabricapi_nmxc_domain`): register/deregister an NVIDIA NMX-C (NVLink) domain controller on a fabric (PATCH `.../nmxc/domains`, operation `ADD`/`DELETE`); no update API, so changing `host`/`port`/`use_tls` replaces the resource. Destroy refuses while the domain still has tenant partitions assigned
+- **NMX-C domain action** (`fabricapi_nmxc_domain_action`): run `reset` (manual reconnect of a DEGRADED domain) or `factory_reset` (**destructive** — wipes every partition on the controller) against an NMX-C domain controller (`POST /api/nmxc/domains/{id}/reset`\|`/factory-reset`); action-style, re-run by changing `triggers`
+- **Topology check** (`fabricapi_topology_check`): run a synchronous, on-demand live topology check — re-collect LLDP and diff it against the deployed intent — in one HTTP response (POST `.../checkTopology`); action-style, mutually exclusive per fabric with the async `fabricapi_topology_audit`
+- **Config diff** (`fabricapi_config_diff`): live-diff a device's running config against what Fabric Manager orchestrated for it (POST `/getConfigDiff`) — **not read-only**, briefly pauses/resumes the device's telemetry; action-style
+- **Fabric inventory** (`fabricapi_fabric_inventory`): own a fabric's entire pre-deploy device list (PATCH `.../editInventoryData`, which fully replaces the list on every apply — there's no safe per-device patch API; destroy removes every device via `DELETE .../inventory`)
+- **Fabric settings** (`fabricapi_fabric_settings`): edit a handful of fabric-level settings in place without `fabricapi_fabric`'s full-replace semantics (PATCH `.../editFabricData`) — `description`, `cnpq` (ECN congestion-notification queue), `num_of_sus`/`max_num_of_sus`
+- **Cable profiles** (`fabricapi_cable_profile_global`, `fabricapi_cable_profile_switch`): manage PFC cable-length profiles applied by SU/role scope or to specific ports on one switch (POST/PATCH/DELETE `.../qos/cable-profiles/...`); applies synchronously, optimistic concurrency via the profile's `version`. Refuses on NVCM-managed fabrics (configure those through NVCM instead)
 
 ### Data sources
 
@@ -43,8 +50,17 @@ Terraform provider for managing Fabric API objects via standard Terraform workfl
 - **IPAM addresses** (`fabricapi_tenant_ip_addresses`, `fabricapi_server_ip_addresses`, `fabricapi_tenant_compute_ip`): a tenant's pool and allocations (all pages), every address a server holds, or one server's address within a tenant
 - **Tenant DHCP** (`fabricapi_tenant_dhcp`): a tenant's DHCP subnet, whether Kea is serving it, and its leases
 - **Rail CIDRPools** (`fabricapi_rail_cidr_pools`, `fabricapi_rail_cidr_pool`): the CIDRPool manifests for a SpectrumX fabric's East-West rails
+- **UFM credentials validate** (`fabricapi_ufm_creds_validate`): check UFM connection details against the live controller before saving them to a fabric (POST `/ValidateUfmCreds`) — not fabric-scoped, a failed check is still `valid = false`, not an error
+- **NMX-C domain probe** (`fabricapi_nmxc_domain_probe`): check reachability/configuration of candidate NMX-C controllers before registering them (POST `.../nmxc/domains/probe`)
+- **NMX-C inventory** (`fabricapi_nmxc_inventory`): fabric-wide NMX-C domain/GPU/health snapshot (GET `.../nmxc/inventory`), served from Fabric Manager's own DB
+- **Day-1 config status** (`fabricapi_day1_config_status`): per-device orchestration/verification status for an intent (GET `/getDay1ConfigStatus`)
+- **Intent validation** (`fabricapi_intent_validation`): whether an intent's last derivation succeeded (GET `/getIntentValidation`)
+- **Intent derivation logs** (`fabricapi_intent_derivation_logs`): the raw intent-derivation log for one device (GET `/getIntentDerivationLogs`)
+- **Fabric inventory** (`fabricapi_fabric_inventory`): read-only pre-deploy device list (GET `/getInventoryByFabricName/{name}`); device passwords are never returned
+- **Fabric inventory ports/hosts** (`fabricapi_fabric_inventory_ports`, `fabricapi_fabric_inventory_hosts`): per-host port allocation from Fabric Manager's DB, or a live host list queried from UFM directly — UFM/InfiniBand fabrics only
+- **Switch PFC** (`fabricapi_switch_pfc`): a switch's live PFC/cable-profile state read directly from the device (GET `.../switches/{hostname}/qos/pfc`) — brownfield visibility regardless of who configured it
 
-The network policy, webhook, IPAM, DHCP and rail CIDRPool APIs (ONES 4.4) are served by Fabric Manager itself and are not proxied by the ONES UI gateway (`https://<ones-host>/api/fm/...`), which answers them with the UI's HTML page. Point `endpoint` at Fabric Manager directly, `https://<ones-host>:8443`, and `auth_endpoint` at the ONES login, `https://<ones-host>/api/user`. All of these calls are synchronous.
+The network policy, webhook, IPAM, DHCP, rail CIDRPool, NMX-C, cable profile, UFM credential, and intent/config-drift APIs (ONES 4.4+) are served by Fabric Manager itself and are not proxied by the ONES UI gateway (`https://<ones-host>/api/fm/...`), which answers them with the UI's HTML page. Point `endpoint` at Fabric Manager directly, `https://<ones-host>:8443`, and `auth_endpoint` at the ONES login, `https://<ones-host>/api/user`. All of these calls are synchronous.
 
 ## Examples (copy/paste friendly)
 
