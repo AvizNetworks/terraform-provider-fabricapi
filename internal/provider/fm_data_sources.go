@@ -105,10 +105,18 @@ type networkPolicySideDS struct {
 	Endpoints   []types.String `tfsdk:"endpoints"`
 }
 
+type networkPolicyRuleDS struct {
+	Protocol   types.String `tfsdk:"protocol"`
+	Port       types.String `tfsdk:"port"`
+	SourcePort types.String `tfsdk:"source_port"`
+	Action     types.String `tfsdk:"action"`
+}
+
 type networkPolicyDS struct {
-	Name        types.String        `tfsdk:"name"`
-	Source      networkPolicySideDS `tfsdk:"source"`
-	Destination networkPolicySideDS `tfsdk:"destination"`
+	Name        types.String          `tfsdk:"name"`
+	Source      networkPolicySideDS   `tfsdk:"source"`
+	Destination networkPolicySideDS   `tfsdk:"destination"`
+	Rules       []networkPolicyRuleDS `tfsdk:"rules"`
 }
 
 type NetworkPoliciesDataSourceModel struct {
@@ -136,7 +144,7 @@ func networkPolicySideDSSchema(which string) schema.SingleNestedAttribute {
 
 func (d *NetworkPoliciesDataSource) Schema(ctx context.Context, req datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "Lists every network policy on a fabric (GET `/fabrics/{fabric}/networkpolicy`).",
+		MarkdownDescription: "Lists every network policy on a fabric, with its traffic rules (GET `/fabrics/{fabric}/networkpolicy`).",
 		Attributes: map[string]schema.Attribute{
 			"fabric_name": fabricNameDSAttribute(),
 			"policies": schema.ListNestedAttribute{
@@ -147,6 +155,18 @@ func (d *NetworkPoliciesDataSource) Schema(ctx context.Context, req datasource.S
 						"name":        computedString("Policy name."),
 						"source":      networkPolicySideDSSchema("source"),
 						"destination": networkPolicySideDSSchema("destination"),
+						"rules": schema.ListNestedAttribute{
+							MarkdownDescription: "The policy's traffic rules. Empty on a policy that covers all traffic.",
+							Computed:            true,
+							NestedObject: schema.NestedAttributeObject{
+								Attributes: map[string]schema.Attribute{
+									"protocol":    computedString("`tcp`, `udp` or `icmp`."),
+									"port":        computedString("Destination port or range, if any."),
+									"source_port": computedString("Source port or range, if any."),
+									"action":      computedString("`allow` or `deny`."),
+								},
+							},
+						},
 					},
 				},
 			},
@@ -162,6 +182,23 @@ func sideToDS(s NetworkPolicySide) networkPolicySideDS {
 		ServiceName: strOrNull(s.ServiceName),
 		Endpoints:   stringList(s.Endpoints),
 	}
+}
+
+func rulesToDS(t *NetworkPolicyTraffic) []networkPolicyRuleDS {
+	out := []networkPolicyRuleDS{}
+	if t == nil {
+		return out
+	}
+	for _, r := range t.Rules {
+		n := normalizeRule(r)
+		out = append(out, networkPolicyRuleDS{
+			Protocol:   types.StringValue(n.Protocol),
+			Port:       strOrNull(string(n.Port)),
+			SourcePort: strOrNull(string(n.SourcePort)),
+			Action:     types.StringValue(n.Action),
+		})
+	}
+	return out
 }
 
 func (d *NetworkPoliciesDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
@@ -183,6 +220,7 @@ func (d *NetworkPoliciesDataSource) Read(ctx context.Context, req datasource.Rea
 			Name:        types.StringValue(p.Policy.Name),
 			Source:      sideToDS(p.Spec.Source),
 			Destination: sideToDS(p.Spec.Destination),
+			Rules:       rulesToDS(p.Spec.Traffic),
 		})
 	}
 	data.FabricName = types.StringValue(fabric)

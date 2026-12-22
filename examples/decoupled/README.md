@@ -528,8 +528,11 @@ All of these calls are synchronous (no `prefer`/operation polling). Network poli
 
 `fabricapi_network_policy` allows traffic from a source to a destination. Shapes: tenant → tenant (whole-tenant route leak, no endpoints), tenant → service (destination endpoints), service → service (endpoints on both sides). Fabric Manager pushes the config to the border/combined leaves, DPUs or spines before answering, so an apply can take a while.
 
+Optional `rules` limit the policy to some traffic. Each rule has a `protocol` (`tcp`, `udp` or `icmp`), an optional `port` and `source_port` (a port such as `443`, or a range such as `8000-8100`), and an `action`: `allow` (the default) or `deny`. Without rules the policy covers all traffic. Rules need a fabric with DPUs; an `icmp` rule takes no ports, and a rule can't repeat another.
+
 - **Adding endpoints** updates the policy in place (PATCH with only the new ones).
 - **Removing an endpoint**, or changing a side's `type`/`tenant_name`/`service_name`, **replaces** the policy (delete, then create) — Fabric Manager can only add endpoints. The plan shows this as `-/+`.
+- **Any change to the rules** (adding, removing or changing one) also replaces the policy, since Fabric Manager can't change or remove a rule. The traffic the policy allows is cut until the new one is created. A rule changed in the ONES UI shows in the next plan, and `apply` puts back the configured rules.
 - On a service → service policy, adding source endpoints alone also replaces it (Fabric Manager requires new destination endpoints in every update).
 - Names are at most 24 characters and unique per fabric. Import with `terraform import fabricapi_network_policy.this <fabric>/<name>`.
 
@@ -550,6 +553,14 @@ terraform -chdir=examples/decoupled/09-network-policy apply -auto-approve \
   -var="policy_name=tenantA-to-storage" -var="source_tenant=TenantA" -var="destination_tenant=TenantB" \
   -var="service_name=storage" \
   -var='destination_endpoints=["192.2.127.129/32","192.2.127.130/32"]'
+
+# Allow only HTTPS and ping (replaces the policy)
+terraform -chdir=examples/decoupled/09-network-policy apply -auto-approve \
+  -state=states/e2e_network_policy.tfstate \
+  -var="policy_name=tenantA-to-storage" -var="source_tenant=TenantA" -var="destination_tenant=TenantB" \
+  -var="service_name=storage" \
+  -var='destination_endpoints=["192.2.127.129/32","192.2.127.130/32"]' \
+  -var='rules=[{protocol="tcp",port="443"},{protocol="icmp"}]'
 
 # Delete the policy and its device config
 terraform -chdir=examples/decoupled/09-network-policy destroy -auto-approve \

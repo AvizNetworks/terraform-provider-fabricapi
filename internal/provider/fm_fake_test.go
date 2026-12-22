@@ -198,7 +198,7 @@ func (f *fakeFM) serveNetworkPolicy(w http.ResponseWriter, r *http.Request, part
 	}
 	switch {
 	case r.Method == http.MethodGet && len(parts) == 3:
-		writeJSON(w, http.StatusOK, map[string]any{"status": "success", "fabricName": fabric, "count": len(list), "policies": list})
+		writeJSON(w, http.StatusOK, map[string]any{"status": "success", "fabricName": fabric, "count": len(list), "policies": policiesAsFMAnswers(list)})
 	case r.Method == http.MethodPost && len(parts) == 3:
 		var p NetworkPolicy
 		_ = json.Unmarshal(raw, &p)
@@ -236,6 +236,13 @@ func (f *fakeFM) serveNetworkPolicy(w http.ResponseWriter, r *http.Request, part
 		}
 		existing.Spec.Source.Endpoints = append(existing.Spec.Source.Endpoints, p.Spec.Source.Endpoints...)
 		existing.Spec.Destination.Endpoints = append(existing.Spec.Destination.Endpoints, p.Spec.Destination.Endpoints...)
+		if p.Spec.Traffic != nil {
+			// FM adds patched rules to the ones the policy has.
+			if existing.Spec.Traffic == nil {
+				existing.Spec.Traffic = &NetworkPolicyTraffic{}
+			}
+			existing.Spec.Traffic.Rules = append(existing.Spec.Traffic.Rules, p.Spec.Traffic.Rules...)
+		}
 		writeJSON(w, http.StatusOK, envelopeOK(map[string]any{"policyName": parts[3]}))
 	case r.Method == http.MethodDelete && len(parts) == 4:
 		i := find(parts[3])
@@ -249,6 +256,33 @@ func (f *fakeFM) serveNetworkPolicy(w http.ResponseWriter, r *http.Request, part
 	default:
 		writeJSON(w, http.StatusMethodNotAllowed, envelopeErr("METHOD", r.Method))
 	}
+}
+
+// policiesAsFMAnswers writes policies as FM's list does: a single port as a
+// JSON number, a range as a string.
+func policiesAsFMAnswers(list []NetworkPolicy) []any {
+	raw, _ := json.Marshal(list)
+	var out []any
+	_ = json.Unmarshal(raw, &out)
+	for _, p := range out {
+		spec, _ := p.(map[string]any)["spec"].(map[string]any)
+		traffic, _ := spec["traffic"].(map[string]any)
+		rules, _ := traffic["rules"].([]any)
+		for _, r := range rules {
+			rule := r.(map[string]any)
+			for _, k := range []string{"port", "sourcePort"} {
+				if s, ok := rule[k].(string); ok {
+					if n, err := strconv.Atoi(s); err == nil {
+						rule[k] = n
+					}
+				}
+			}
+		}
+	}
+	if out == nil {
+		out = []any{}
+	}
+	return out
 }
 
 // ------------------------------------------------------------------- webhooks

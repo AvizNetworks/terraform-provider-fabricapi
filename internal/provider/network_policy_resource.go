@@ -4,18 +4,23 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 
+	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/listplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-framework/types/basetypes"
 )
 
 var (
@@ -36,6 +41,13 @@ const (
 	// maxNetworkPolicyNameLength is FM's limit: the name is embedded in the
 	// prefix-list/route-map names pushed to the devices.
 	maxNetworkPolicyNameLength = 24
+
+	// Traffic rule protocols and actions, in the lower case FM uses.
+	networkPolicyProtocolTCP  = "tcp"
+	networkPolicyProtocolUDP  = "udp"
+	networkPolicyProtocolICMP = "icmp"
+	networkPolicyActionAllow  = "allow"
+	networkPolicyActionDeny   = "deny"
 )
 
 // NetworkPolicyResource manages a Fabric Manager network policy:
@@ -45,7 +57,8 @@ const (
 // FM's PATCH can only add endpoints. ModifyPlan therefore plans an in-place
 // update only when the new endpoint sets are supersets of the old ones and FM
 // will accept the patch; anything else (removing an endpoint, changing a side's
-// type/tenant/service) is planned as a replacement.
+// type/tenant/service) is planned as a replacement. FM cannot change or remove
+// a traffic rule either, so any change to the rules is a replacement too.
 type NetworkPolicyResource struct {
 	client *APIClient
 }
@@ -57,11 +70,19 @@ type NetworkPolicySideModel struct {
 	Endpoints   types.Set    `tfsdk:"endpoints"`
 }
 
+type NetworkPolicyRuleModel struct {
+	Protocol   types.String `tfsdk:"protocol"`
+	Port       types.String `tfsdk:"port"`
+	SourcePort types.String `tfsdk:"source_port"`
+	Action     types.String `tfsdk:"action"`
+}
+
 type NetworkPolicyResourceModel struct {
 	FabricName  types.String           `tfsdk:"fabric_name"`
 	Name        types.String           `tfsdk:"name"`
 	Source      NetworkPolicySideModel `tfsdk:"source"`
 	Destination NetworkPolicySideModel `tfsdk:"destination"`
+	Rules       types.List             `tfsdk:"rules"`
 	ID          types.String           `tfsdk:"id"`
 }
 
@@ -71,6 +92,13 @@ var networkPolicySideAttrTypes = map[string]attr.Type{
 	"service_name": types.StringType,
 	"endpoints":    types.SetType{ElemType: types.StringType},
 }
+
+var networkPolicyRuleType = types.ObjectType{AttrTypes: map[string]attr.Type{
+	"protocol":    types.StringType,
+	"port":        types.StringType,
+	"source_port": types.StringType,
+	"action":      types.StringType,
+}}
 
 func (r *NetworkPolicyResource) Metadata(ctx context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
 	resp.TypeName = req.ProviderTypeName + "_network_policy"
@@ -107,11 +135,47 @@ func networkPolicySideSchema(which string) schema.SingleNestedAttribute {
 	}
 }
 
+func networkPolicyRulesSchema() schema.ListNestedAttribute {
+	port := func(which string) schema.StringAttribute {
+		return schema.StringAttribute{
+			MarkdownDescription: which + " port (`443`) or inclusive range (`8000-8100`). Unset matches every port. Not allowed on an `icmp` rule.",
+			Optional:            true,
+			Validators:          []validator.String{portRangeValidator{}},
+		}
+	}
+	return schema.ListNestedAttribute{
+		MarkdownDescription: "Traffic rules: the policy covers only the traffic they match, and allows or denies it. Leave unset to allow all traffic " +
+			"from source to destination. Fabric Manager applies rules on fabrics with DPUs only, and refuses a rule that repeats another. " +
+			"It cannot change or remove a rule, so any change to the rules replaces the policy: the traffic it allows is cut until the new one is created.",
+		Optional:      true,
+		Validators:    []validator.List{listvalidator.SizeAtLeast(1)},
+		PlanModifiers: []planmodifier.List{listplanmodifier.RequiresReplace()},
+		NestedObject: schema.NestedAttributeObject{
+			Attributes: map[string]schema.Attribute{
+				"protocol": schema.StringAttribute{
+					MarkdownDescription: "`tcp`, `udp` or `icmp`.",
+					Required:            true,
+					Validators:          []validator.String{stringvalidator.OneOf(networkPolicyProtocolTCP, networkPolicyProtocolUDP, networkPolicyProtocolICMP)},
+				},
+				"port":        port("Destination"),
+				"source_port": port("Source"),
+				"action": schema.StringAttribute{
+					MarkdownDescription: "`allow` (the default) or `deny`.",
+					Optional:            true,
+					Computed:            true,
+					Default:             stringdefault.StaticString(networkPolicyActionAllow),
+					Validators:          []validator.String{stringvalidator.OneOf(networkPolicyActionAllow, networkPolicyActionDeny)},
+				},
+			},
+		},
+	}
+}
+
 func (r *NetworkPolicyResource) Schema(ctx context.Context, req resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "Manages a network policy: allows traffic from a source (tenant or service endpoints) to a destination " +
-			"(POST/PATCH/DELETE `/fabrics/{fabric}/networkpolicy`). Fabric Manager pushes the config to the fabric's border/combined " +
-			"leaves, DPUs or spines before answering. Only supported on fabrics with External tenant control.\n\n" +
+			"(POST/PATCH/DELETE `/fabrics/{fabric}/networkpolicy`), optionally limited by traffic rules. Fabric Manager pushes the config to " +
+			"the fabric's border/combined leaves, DPUs or spines before answering. Only supported on fabrics with External tenant control.\n\n" +
 			"Supported shapes: tenant → tenant (whole-tenant route leak, no endpoints), tenant → service, service → service. " +
 			"A policy whose source and destination tenant are the same is recorded by Fabric Manager without pushing device config.",
 		Attributes: map[string]schema.Attribute{
@@ -134,6 +198,7 @@ func (r *NetworkPolicyResource) Schema(ctx context.Context, req resource.SchemaR
 			},
 			"source":      networkPolicySideSchema("source"),
 			"destination": networkPolicySideSchema("destination"),
+			"rules":       networkPolicyRulesSchema(),
 			"id": schema.StringAttribute{
 				MarkdownDescription: "`<fabric>/<name>`.",
 				Computed:            true,
@@ -189,6 +254,197 @@ func (r *NetworkPolicyResource) ValidateConfig(ctx context.Context, req resource
 				"destination.endpoints is required when destination.type is \"service\".")
 		}
 	}
+	validateRules(ctx, data.Rules, &resp.Diagnostics)
+}
+
+// validateRules refuses what FM would refuse after it has started on the
+// devices: ports on an ICMP rule, and a rule that repeats another. Rules with
+// values not known yet are skipped.
+func validateRules(ctx context.Context, rules types.List, diags *diag.Diagnostics) {
+	if rules.IsNull() || rules.IsUnknown() {
+		return
+	}
+	seen := map[string]int{}
+	for i, el := range rules.Elements() {
+		obj, ok := el.(types.Object)
+		if !ok || obj.IsNull() || obj.IsUnknown() {
+			continue
+		}
+		var m NetworkPolicyRuleModel
+		if d := obj.As(ctx, &m, basetypes.ObjectAsOptions{}); d.HasError() {
+			diags.Append(d...)
+			continue
+		}
+		at := path.Root("rules").AtListIndex(i)
+		if m.Protocol.ValueString() == networkPolicyProtocolICMP {
+			for _, p := range []struct {
+				name string
+				v    types.String
+			}{{"port", m.Port}, {"source_port", m.SourcePort}} {
+				if !p.v.IsNull() && !p.v.IsUnknown() {
+					diags.AddAttributeError(at.AtName(p.name), "Port on an ICMP rule",
+						fmt.Sprintf("rules[%d] is an icmp rule, which takes no port or source_port.", i))
+				}
+			}
+		}
+		if m.Protocol.IsUnknown() || m.Port.IsUnknown() || m.SourcePort.IsUnknown() || m.Action.IsUnknown() {
+			continue
+		}
+		key := ruleKey(NetworkPolicyRule{
+			Protocol:   m.Protocol.ValueString(),
+			Port:       NetworkPolicyPort(m.Port.ValueString()),
+			SourcePort: NetworkPolicyPort(m.SourcePort.ValueString()),
+			Action:     m.Action.ValueString(),
+		})
+		if j, dup := seen[key]; dup {
+			diags.AddAttributeError(at, "Repeated traffic rule",
+				fmt.Sprintf("rules[%d] repeats rules[%d]; Fabric Manager refuses a rule that repeats another.", i, j))
+			continue
+		}
+		seen[key] = i
+	}
+}
+
+// portRangeValidator accepts a port from 1 to 65535, or an inclusive range of
+// two such ports from the lower to the higher, such as "8000-8100".
+type portRangeValidator struct{}
+
+func (portRangeValidator) Description(context.Context) string {
+	return "a port from 1 to 65535, or a range such as 8000-8100 from the lower port to the higher"
+}
+
+func (v portRangeValidator) MarkdownDescription(ctx context.Context) string {
+	return v.Description(ctx)
+}
+
+func (portRangeValidator) ValidateString(ctx context.Context, req validator.StringRequest, resp *validator.StringResponse) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
+		return
+	}
+	if err := checkPortRange(req.ConfigValue.ValueString()); err != nil {
+		resp.Diagnostics.AddAttributeError(req.Path, "Invalid port", err.Error())
+	}
+}
+
+func checkPortRange(s string) error {
+	lo, hi, isRange := strings.Cut(s, "-")
+	low, okLow := parsePort(lo)
+	high, okHigh := low, okLow
+	if isRange {
+		high, okHigh = parsePort(hi)
+	}
+	if !okLow || !okHigh {
+		return fmt.Errorf("%q is not a port from 1 to 65535 or a range such as 8000-8100", s)
+	}
+	if low > high {
+		return fmt.Errorf("port range %q must run from the lower port to the higher", s)
+	}
+	return nil
+}
+
+// parsePort reads a port from 1 to 65535 written in plain digits, without a
+// sign or leading zeros, so that it compares equal to FM's answer.
+func parsePort(s string) (int, bool) {
+	if s == "" || len(s) > 5 || s[0] == '0' {
+		return 0, false
+	}
+	for _, c := range s {
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+	}
+	n, err := strconv.Atoi(s)
+	return n, err == nil && n <= 65535
+}
+
+// normalizeRule writes a rule as FM means it: protocol and action in lower
+// case, "permit" as "allow", no action as "allow", ports without spaces.
+func normalizeRule(r NetworkPolicyRule) NetworkPolicyRule {
+	action := strings.ToLower(strings.TrimSpace(r.Action))
+	if action == "" || action == "permit" {
+		action = networkPolicyActionAllow
+	}
+	return NetworkPolicyRule{
+		Protocol:   strings.ToLower(strings.TrimSpace(r.Protocol)),
+		Port:       NetworkPolicyPort(strings.ReplaceAll(string(r.Port), " ", "")),
+		SourcePort: NetworkPolicyPort(strings.ReplaceAll(string(r.SourcePort), " ", "")),
+		Action:     action,
+	}
+}
+
+// ruleKey writes a rule as text, such as "udp|8000-8100|53|deny".
+func ruleKey(r NetworkPolicyRule) string {
+	n := normalizeRule(r)
+	return n.Protocol + "|" + string(n.Port) + "|" + string(n.SourcePort) + "|" + n.Action
+}
+
+// sameRules reports whether a and b hold the same rules in any order.
+func sameRules(a, b []NetworkPolicyRule) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	ka := make([]string, 0, len(a))
+	kb := make([]string, 0, len(b))
+	for i := range a {
+		ka = append(ka, ruleKey(a[i]))
+		kb = append(kb, ruleKey(b[i]))
+	}
+	sort.Strings(ka)
+	sort.Strings(kb)
+	return strings.Join(ka, "\n") == strings.Join(kb, "\n")
+}
+
+// rulesFromModel turns the configured rules into FM's form; nil when there are
+// none.
+func rulesFromModel(ctx context.Context, l types.List) ([]NetworkPolicyRule, diag.Diagnostics) {
+	if l.IsNull() || l.IsUnknown() {
+		return nil, nil
+	}
+	var models []NetworkPolicyRuleModel
+	diags := l.ElementsAs(ctx, &models, false)
+	var out []NetworkPolicyRule
+	for _, m := range models {
+		out = append(out, NetworkPolicyRule{
+			Protocol:   m.Protocol.ValueString(),
+			Port:       NetworkPolicyPort(m.Port.ValueString()),
+			SourcePort: NetworkPolicyPort(m.SourcePort.ValueString()),
+			Action:     m.Action.ValueString(),
+		})
+	}
+	return out, diags
+}
+
+// rulesToModel turns FM's rules into the model. When they match prior (config
+// or state) in any order and form, prior is kept as it is, so FM's own way of
+// writing a rule, such as a port as a number, causes no diff.
+func rulesToModel(ctx context.Context, traffic *NetworkPolicyTraffic, prior types.List) (types.List, diag.Diagnostics) {
+	var remote []NetworkPolicyRule
+	if traffic != nil {
+		remote = traffic.Rules
+	}
+	if !prior.IsNull() && !prior.IsUnknown() {
+		known, diags := rulesFromModel(ctx, prior)
+		if diags.HasError() {
+			return prior, diags
+		}
+		if sameRules(known, remote) {
+			return prior, nil
+		}
+	}
+	if len(remote) == 0 {
+		return types.ListNull(networkPolicyRuleType), nil
+	}
+	models := make([]NetworkPolicyRuleModel, 0, len(remote))
+	for _, r := range remote {
+		n := normalizeRule(r)
+		models = append(models, NetworkPolicyRuleModel{
+			Protocol:   types.StringValue(n.Protocol),
+			Port:       strOrNull(string(n.Port)),
+			SourcePort: strOrNull(string(n.SourcePort)),
+			Action:     types.StringValue(n.Action),
+		})
+	}
+	return types.ListValueFrom(ctx, networkPolicyRuleType, models)
 }
 
 // endpointSet returns a side's endpoints as a set of strings (nil-safe).
@@ -303,6 +559,8 @@ func (r *NetworkPolicyResource) Create(ctx context.Context, req resource.CreateR
 	resp.Diagnostics.Append(d...)
 	dstEndpoints, d := setValues(ctx, data.Destination.Endpoints)
 	resp.Diagnostics.Append(d...)
+	rules, d := rulesFromModel(ctx, data.Rules)
+	resp.Diagnostics.Append(d...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -310,6 +568,9 @@ func (r *NetworkPolicyResource) Create(ctx context.Context, req resource.CreateR
 	policy := newNetworkPolicy(data.Name.ValueString(),
 		sideFromModel(ctx, data.Source, srcEndpoints),
 		sideFromModel(ctx, data.Destination, dstEndpoints))
+	if len(rules) > 0 {
+		policy.Spec.Traffic = &NetworkPolicyTraffic{Rules: rules}
+	}
 	if err := r.client.CreateNetworkPolicy(ctx, fabricName, policy); err != nil {
 		resp.Diagnostics.AddError("Unable to create network policy", err.Error())
 		return
@@ -381,11 +642,14 @@ func (r *NetworkPolicyResource) Read(ctx context.Context, req resource.ReadReque
 	resp.Diagnostics.Append(d...)
 	dst, d := sideToModel(ctx, policy.Spec.Destination, data.Destination)
 	resp.Diagnostics.Append(d...)
+	rules, d := rulesToModel(ctx, policy.Spec.Traffic, data.Rules)
+	resp.Diagnostics.Append(d...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 	data.Source = src
 	data.Destination = dst
+	data.Rules = rules
 	data.FabricName = types.StringValue(fabricName)
 	data.ID = types.StringValue(fabricName + "/" + data.Name.ValueString())
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
@@ -473,6 +737,8 @@ func (r *NetworkPolicyResource) ImportState(ctx context.Context, req resource.Im
 	resp.Diagnostics.Append(d...)
 	dst, d := sideToModel(ctx, policy.Spec.Destination, empty)
 	resp.Diagnostics.Append(d...)
+	rules, d := rulesToModel(ctx, policy.Spec.Traffic, types.ListNull(networkPolicyRuleType))
+	resp.Diagnostics.Append(d...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -481,6 +747,7 @@ func (r *NetworkPolicyResource) ImportState(ctx context.Context, req resource.Im
 		Name:        types.StringValue(name),
 		Source:      src,
 		Destination: dst,
+		Rules:       rules,
 		ID:          types.StringValue(fabric + "/" + name),
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)

@@ -32,6 +32,7 @@ import (
 //
 //	TFACC_TENANT_A, TFACC_TENANT_B   two existing tenants (network policy lifecycle)
 //	TFACC_SERVICE_ENDPOINTS          comma-separated endpoints in TENANT_B for the policy (default 192.2.127.129/32,192.2.127.130/32)
+//	TFACC_RULES=1                    with the two tenants: the fabric has DPUs, so test traffic rules too
 //	TFACC_SERVER                     a compute server in the fabric inventory (IPAM address queries)
 //	TFACC_DHCP_TENANT                a tenant DHCP applies to (DHCP read/retry/reconcile)
 //	TFACC_RAIL                       a rail name with a CIDRPool (rail data sources)
@@ -349,6 +350,69 @@ data "fabricapi_network_policies" "all" { depends_on = [fabricapi_network_policy
 			}
 			if p != nil {
 				return fmt.Errorf("network policy %s still exists", accName("np"))
+			}
+			return nil
+		},
+	})
+}
+
+// TestAccNetworkPolicyRules runs only on a fabric with DPUs, where Fabric
+// Manager applies traffic rules.
+func TestAccNetworkPolicyRules(t *testing.T) {
+	tenantA, tenantB := os.Getenv("TFACC_TENANT_A"), os.Getenv("TFACC_TENANT_B")
+	if os.Getenv("TFACC_RULES") == "" || tenantA == "" || tenantB == "" {
+		t.Skip("set TFACC_RULES=1, TFACC_TENANT_A and TFACC_TENANT_B on a fabric with DPUs")
+	}
+	addr := "fabricapi_network_policy.r"
+	name := accName("npr")
+	endpoints := strings.Split(envOr("TFACC_SERVICE_ENDPOINTS", "192.2.127.129/32,192.2.127.130/32"), ",")
+	if len(endpoints) < 2 {
+		t.Fatal("TFACC_SERVICE_ENDPOINTS needs two endpoints")
+	}
+	udpDeny := `{ protocol = "udp", port = "8000-8100", source_port = "53", action = "deny" }`
+	cfg := func(eps []string, tcpPort string) string {
+		return accProvider + fmt.Sprintf(`
+resource "fabricapi_network_policy" "r" {
+  name        = %q
+  source      = { type = "tenant", tenant_name = %q }
+  destination = { type = "service", tenant_name = %q, service_name = "tfacc", endpoints = ["%s"] }
+  rules       = [{ protocol = "tcp", port = %q }, %s, { protocol = "icmp" }]
+}
+`, name, tenantA, tenantB, strings.Join(eps, `", "`), tcpPort, udpDeny)
+	}
+	fabric := os.Getenv("FABRIC_NAME")
+	tfresource.Test(t, tfresource.TestCase{
+		PreCheck:                 func() { accPreCheck(t) },
+		ProtoV6ProviderFactories: accProviderFactories(),
+		Steps: []tfresource.TestStep{
+			{
+				Config: cfg(endpoints[:1], "443"),
+				Check:  tfresource.TestCheckResourceAttr(addr, "rules.#", "3"),
+			},
+			{
+				// Adding an endpoint is an in-place update. Had Fabric Manager
+				// dropped the rules, the plan after apply would not be empty.
+				Config: cfg(endpoints, "443"),
+				ConfigPlanChecks: tfresource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{plancheck.ExpectResourceAction(addr, plancheck.ResourceActionUpdate)},
+				},
+			},
+			{
+				Config: cfg(endpoints, "8443"),
+				ConfigPlanChecks: tfresource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{plancheck.ExpectResourceAction(addr, plancheck.ResourceActionDestroyBeforeCreate)},
+				},
+				Check: tfresource.TestCheckResourceAttr(addr, "rules.0.port", "8443"),
+			},
+			{ResourceName: addr, ImportState: true, ImportStateId: fabric + "/" + name, ImportStateVerify: true},
+		},
+		CheckDestroy: func(*terraform.State) error {
+			p, err := accClient(t).FindNetworkPolicy(context.Background(), fabric, name)
+			if err != nil {
+				return err
+			}
+			if p != nil {
+				return fmt.Errorf("network policy %s still exists", name)
 			}
 			return nil
 		},
