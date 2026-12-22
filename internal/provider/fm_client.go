@@ -70,13 +70,19 @@ func parseFMError(status int, body []byte) *FMAPIError {
 		out.Code = str(e["code"])
 		out.Message = str(e["detail"])
 	case string:
+		out.Code = e
 		out.Message = strings.TrimSpace(e)
 	}
 	if out.Code == "" {
 		out.Code = str(m["errorCode"])
 	}
-	if out.Message == "" {
-		out.Message = str(m["message"])
+	// Some endpoints (e.g. ValidateUfmCreds) carry a short code in "error" and
+	// the actual detail in a top-level "message" - prefer that detail once we
+	// have one, rather than leaving Message as the bare code.
+	if out.Message == "" || out.Message == out.Code {
+		if msg := str(m["message"]); msg != "" {
+			out.Message = msg
+		}
 	}
 	if out.Message == "" {
 		out.Message = apiErrorBody(body)
@@ -128,14 +134,29 @@ func fmPath(literalAndNames ...string) string {
 // doFM sends one request to Fabric Manager and returns the raw body of a 2xx
 // response. Non-2xx responses become *FMAPIError.
 func (c *APIClient) doFM(ctx context.Context, method, path string, query url.Values, body any, accept string) ([]byte, int, error) {
+	if accept == "" {
+		accept = "application/json"
+	}
+	return c.doFMHeaders(ctx, method, path, query, body, map[string]string{"Accept": accept})
+}
+
+// doFMHeaders is doFM with caller-supplied extra headers (e.g. If-Match,
+// Idempotency-Key, Prefer). "Accept" defaults to application/json unless the
+// caller sets it. Non-2xx responses become *FMAPIError; an HTML body (the
+// ONES gateway's SPA fallback for a route it doesn't proxy) becomes a plain
+// error explaining the likely misconfiguration.
+func (c *APIClient) doFMHeaders(ctx context.Context, method, path string, query url.Values, body any, headers map[string]string) ([]byte, int, error) {
 	u := strings.TrimRight(c.Endpoint, "/") + "/" + strings.TrimLeft(path, "/")
 	if len(query) > 0 {
 		u += "?" + query.Encode()
 	}
-	if accept == "" {
-		accept = "application/json"
+	if headers == nil {
+		headers = map[string]string{}
 	}
-	respBody, status, err := c.doRequestRawWithHeaders(ctx, method, u, body, 60*time.Minute, map[string]string{"Accept": accept})
+	if _, ok := headers["Accept"]; !ok {
+		headers["Accept"] = "application/json"
+	}
+	respBody, status, err := c.doRequestRawWithHeaders(ctx, method, u, body, 60*time.Minute, headers)
 	if err != nil {
 		return nil, status, err
 	}
@@ -161,21 +182,34 @@ type fmEnvelope[T any] struct {
 
 // doFMData sends a request and decodes the `data` field of the success envelope.
 func doFMData[T any](ctx context.Context, c *APIClient, method, path string, query url.Values, body any) (*T, error) {
-	raw, _, err := c.doFM(ctx, method, path, query, body, "")
+	data, _, err := doFMDataHeaders[T](ctx, c, method, path, query, body, nil)
+	return data, err
+}
+
+// doFMDataHeaders is doFMData with caller-supplied extra headers (e.g.
+// If-Match, Idempotency-Key, Prefer), also returning the response status so
+// callers can distinguish e.g. 200 vs 201 vs 202.
+func doFMDataHeaders[T any](ctx context.Context, c *APIClient, method, path string, query url.Values, body any, headers map[string]string) (*T, int, error) {
+	raw, status, err := c.doFMHeaders(ctx, method, path, query, body, headers)
 	if err != nil {
-		return nil, err
+		return nil, status, err
 	}
 	var env fmEnvelope[T]
 	if err := json.Unmarshal(raw, &env); err != nil {
-		return nil, fmt.Errorf("decode %s %s response: %w (body=%s)", method, path, err, apiErrorBody(raw))
+		return nil, status, fmt.Errorf("decode %s %s response: %w (body=%s)", method, path, err, apiErrorBody(raw))
 	}
-	return &env.Data, nil
+	return &env.Data, status, nil
 }
 
 // doFMJSON sends a request and decodes the whole body (for the endpoints that
 // don't use the envelope). A 204 or empty body leaves out untouched.
 func doFMJSON(ctx context.Context, c *APIClient, method, path string, query url.Values, body, out any) (int, error) {
-	raw, status, err := c.doFM(ctx, method, path, query, body, "")
+	return doFMJSONHeaders(ctx, c, method, path, query, body, nil, out)
+}
+
+// doFMJSONHeaders is doFMJSON with caller-supplied extra headers.
+func doFMJSONHeaders(ctx context.Context, c *APIClient, method, path string, query url.Values, body any, headers map[string]string, out any) (int, error) {
+	raw, status, err := c.doFMHeaders(ctx, method, path, query, body, headers)
 	if err != nil {
 		return status, err
 	}
@@ -676,4 +710,40 @@ type RailCidrPool struct {
 // GetRailCidrPool returns one rail's CIDRPool document.
 func (c *APIClient) GetRailCidrPool(ctx context.Context, fabricName, railName string) (*RailCidrPool, error) {
 	return doFMData[RailCidrPool](ctx, c, http.MethodGet, fmPath("fabrics", fabricName, "rails", railName, "cidrpool"), nil, nil)
+}
+
+// ------------------------------------------------------------ UFM creds ---
+
+// ValidateUfmCredsRequest is the body of POST /ValidateUfmCreds.
+type ValidateUfmCredsRequest struct {
+	UfmUrl   string `json:"ufmUrl"`
+	Username string `json:"username"`
+	Password string `json:"password"`
+}
+
+// ValidateUfmCredsResult is the (always-200-on-valid-input) response body.
+// Valid is only meaningful when Error is empty: a malformed request (missing
+// field) surfaces as an error from ValidateUfmCreds instead, since FM answers
+// that case with 400/500.
+type ValidateUfmCredsResult struct {
+	Valid   bool   `json:"success"`
+	Message string `json:"message"`
+}
+
+// ValidateUfmCreds checks arbitrary UFM connection details (POST
+// /ValidateUfmCreds) without requiring an existing fabric — useful before a
+// fabric is created, or to re-check stored credentials independently of
+// `fabricapi_fabric`. A non-nil error means the request itself was rejected
+// (missing field, or FM hit an internal error); check Valid for the actual
+// credential-check outcome.
+func (c *APIClient) ValidateUfmCreds(ctx context.Context, ufmURL, username, password string) (*ValidateUfmCredsResult, error) {
+	var out ValidateUfmCredsResult
+	if _, err := doFMJSON(ctx, c, http.MethodPost, "ValidateUfmCreds", nil, ValidateUfmCredsRequest{
+		UfmUrl:   ufmURL,
+		Username: username,
+		Password: password,
+	}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
 }
