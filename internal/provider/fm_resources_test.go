@@ -441,6 +441,14 @@ func TestNetworkPolicyResource_RulesChangedInONES(t *testing.T) {
 				PlanOnly: true,
 			},
 			{
+				// FM's other spellings of a range and of the actions: nothing to do.
+				PreConfig: setRules(
+					NetworkPolicyRule{Protocol: "udp", Port: "8000:8100", SourcePort: "53", Action: "drop"},
+					NetworkPolicyRule{Protocol: "tcp", Port: "443", Action: "accept"}),
+				Config:   config,
+				PlanOnly: true,
+			},
+			{
 				// A rule added in ONES shows in the plan, and apply puts back
 				// the configured rules.
 				PreConfig: setRules(
@@ -465,7 +473,8 @@ func TestNetworkPolicyResource_RuleValidation(t *testing.T) {
 		{`{ protocol = "tcp", port = "70000" }`, `is\s+not\s+a\s+port\s+from\s+1\s+to\s+65535`},
 		{`{ protocol = "tcp", source_port = "0" }`, `is\s+not\s+a\s+port\s+from\s+1\s+to\s+65535`},
 		{`{ protocol = "tcp", port = "9000-8000" }`, `must\s+run\s+from\s+the\s+lower\s+port\s+to\s+the\s+higher`},
-		{`{ protocol = "tcp", port = "443" }, { protocol = "tcp", port = "443", action = "allow" }`, `rules\[1\]\s+repeats\s+rules\[0\]`},
+		{`{ protocol = "tcp", port = "443" }, { protocol = "tcp", port = "443", action = "allow" }`, `rules\[1\]\s+matches\s+the\s+same\s+traffic\s+as\s+rules\[0\]`},
+		{`{ protocol = "tcp", port = "443" }, { protocol = "tcp", port = "443", action = "deny" }`, `rules\[1\]\s+matches\s+the\s+same\s+traffic\s+as\s+rules\[0\]`},
 		{`{ protocol = "sctp" }`, `value\s+must\s+be\s+one\s+of`},
 		{`{ protocol = "tcp", action = "permit" }`, `value\s+must\s+be\s+one\s+of`},
 		{``, `must\s+contain\s+at\s+least\s+1`},

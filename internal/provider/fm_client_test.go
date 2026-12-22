@@ -398,4 +398,20 @@ func TestSameRules(t *testing.T) {
 	if sameRules(config, config[:1]) || !sameRules(nil, nil) {
 		t.Fatal("rule counts")
 	}
+	// FM's other spellings of any port, a range and an action.
+	var icmp NetworkPolicyRule
+	if err := json.Unmarshal([]byte(`{"protocol":"icmp","port":0}`), &icmp); err != nil {
+		t.Fatal(err)
+	}
+	config = []NetworkPolicyRule{{Protocol: "icmp"}, {Protocol: "tcp"}, {Protocol: "udp", Port: "8000-8100", SourcePort: "53", Action: "deny"}}
+	fm = []NetworkPolicyRule{icmp, {Protocol: "tcp", Port: "any", SourcePort: "*", Action: "accept"}, {Protocol: "udp", Port: "8000:8100", SourcePort: "53", Action: "drop"}}
+	if !sameRules(config, fm) {
+		t.Fatalf("FM's other spellings must match: %v", fm)
+	}
+	if !sameRules([]NetworkPolicyRule{{Protocol: "tcp", Port: "22", Action: "deny"}}, []NetworkPolicyRule{{Protocol: "tcp", Port: "22", Action: "reject"}}) {
+		t.Fatal("reject must match deny")
+	}
+	if sameRules([]NetworkPolicyRule{{Protocol: "tcp", Port: "443"}}, []NetworkPolicyRule{{Protocol: "tcp", Port: "443", Action: "drop"}}) {
+		t.Fatal("drop must not match allow")
+	}
 }

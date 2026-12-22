@@ -290,15 +290,17 @@ func validateRules(ctx context.Context, rules types.List, diags *diag.Diagnostic
 		if m.Protocol.IsUnknown() || m.Port.IsUnknown() || m.SourcePort.IsUnknown() || m.Action.IsUnknown() {
 			continue
 		}
-		key := ruleKey(NetworkPolicyRule{
+		// The action is left out: one rule cannot allow and another deny the
+		// same traffic.
+		key := trafficKey(NetworkPolicyRule{
 			Protocol:   m.Protocol.ValueString(),
 			Port:       NetworkPolicyPort(m.Port.ValueString()),
 			SourcePort: NetworkPolicyPort(m.SourcePort.ValueString()),
-			Action:     m.Action.ValueString(),
 		})
 		if j, dup := seen[key]; dup {
 			diags.AddAttributeError(at, "Repeated traffic rule",
-				fmt.Sprintf("rules[%d] repeats rules[%d]; Fabric Manager refuses a rule that repeats another.", i, j))
+				fmt.Sprintf("rules[%d] matches the same traffic as rules[%d]; Fabric Manager refuses a rule that repeats another, "+
+					"and the same traffic cannot be both allowed and denied.", i, j))
 			continue
 		}
 		seen[key] = i
@@ -358,24 +360,46 @@ func parsePort(s string) (int, bool) {
 }
 
 // normalizeRule writes a rule as FM means it: protocol and action in lower
-// case, "permit" as "allow", no action as "allow", ports without spaces.
+// case, no action, "permit" or "accept" as "allow", "drop" or "reject" as
+// "deny", and ports as normalizePort writes them.
 func normalizeRule(r NetworkPolicyRule) NetworkPolicyRule {
 	action := strings.ToLower(strings.TrimSpace(r.Action))
-	if action == "" || action == "permit" {
+	switch action {
+	case "", "permit", "accept":
 		action = networkPolicyActionAllow
+	case "drop", "reject":
+		action = networkPolicyActionDeny
 	}
 	return NetworkPolicyRule{
 		Protocol:   strings.ToLower(strings.TrimSpace(r.Protocol)),
-		Port:       NetworkPolicyPort(strings.ReplaceAll(string(r.Port), " ", "")),
-		SourcePort: NetworkPolicyPort(strings.ReplaceAll(string(r.SourcePort), " ", "")),
+		Port:       normalizePort(r.Port),
+		SourcePort: normalizePort(r.SourcePort),
 		Action:     action,
 	}
 }
 
+// normalizePort writes a port without spaces, a range with a dash
+// ("8000:8100" as "8000-8100"), and any port ("0", "any", "*") as empty, as
+// the config writes it.
+func normalizePort(p NetworkPolicyPort) NetworkPolicyPort {
+	s := strings.ReplaceAll(string(p), " ", "")
+	switch strings.ToLower(s) {
+	case "0", "any", "*":
+		return ""
+	}
+	return NetworkPolicyPort(strings.ReplaceAll(s, ":", "-"))
+}
+
+// trafficKey writes the traffic a rule matches as text, such as
+// "udp|8000-8100|53".
+func trafficKey(r NetworkPolicyRule) string {
+	n := normalizeRule(r)
+	return n.Protocol + "|" + string(n.Port) + "|" + string(n.SourcePort)
+}
+
 // ruleKey writes a rule as text, such as "udp|8000-8100|53|deny".
 func ruleKey(r NetworkPolicyRule) string {
-	n := normalizeRule(r)
-	return n.Protocol + "|" + string(n.Port) + "|" + string(n.SourcePort) + "|" + n.Action
+	return trafficKey(r) + "|" + normalizeRule(r).Action
 }
 
 // sameRules reports whether a and b hold the same rules in any order.
