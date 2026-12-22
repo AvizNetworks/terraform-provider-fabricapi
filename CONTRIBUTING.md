@@ -68,7 +68,7 @@ export FABRIC_NAME="<external-tenant-control fabric>"
 TF_ACC=1 go test ./internal/provider/ -run TestAcc -v -timeout 30m
 ```
 
-On a fabric that isn't deployed (no tenants, DHCP server or rails) the tests cover the full webhook and IPAM-static lifecycles and Fabric Manager's real error responses for the rest. On a deployed fabric, set `TFACC_TENANT_A`/`TFACC_TENANT_B` (network policy lifecycle), `TFACC_SERVER` (IPAM address lookups), `TFACC_DHCP_TENANT` (DHCP read/retry/reconcile and DHCP-mode IPAM) and `TFACC_RAIL` (rail CIDRPools) to switch on the success paths; see the top of `fm_acc_test.go`.
+On a fabric that isn't deployed (no tenants, DHCP server or rails) the tests cover the full webhook and IPAM-static lifecycles and Fabric Manager's real error responses for the rest. On a deployed fabric, set `TFACC_TENANT_A`/`TFACC_TENANT_B` (network policy lifecycle; add `TFACC_RULES=1` on a fabric with DPUs for traffic rules), `TFACC_SERVER` (IPAM address lookups), `TFACC_DHCP_TENANT` (DHCP read/retry/reconcile and DHCP-mode IPAM) and `TFACC_RAIL` (rail CIDRPools) to switch on the success paths; see the top of `fm_acc_test.go`.
 
 ## Manual testing with examples (interactive)
 

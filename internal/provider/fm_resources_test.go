@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"regexp"
@@ -287,6 +288,208 @@ func TestNetworkPolicyResource_CreateErrorIsReported(t *testing.T) {
 			ExpectError: regexp.MustCompile(`(?s)NETWORK_POLICY_CREATION_FAILED: Source tenant 'TenantA'\s+not\s+found`),
 		}},
 	})
+}
+
+// ------------------------------------------------------------ traffic rules
+
+const (
+	ruleTCP443  = `{ protocol = "tcp", port = "443" }`
+	ruleTCP8443 = `{ protocol = "tcp", port = "8443" }`
+	ruleUDPDeny = `{ protocol = "udp", port = "8000-8100", source_port = "53", action = "deny" }`
+	ruleICMP    = `{ protocol = "icmp" }`
+)
+
+func networkPolicyRulesConfig(f *fakeFM, endpoints, rules string) string {
+	return f.providerConfig() + fmt.Sprintf(`
+resource "fabricapi_network_policy" "p" {
+  name        = "np1"
+  source      = { type = "tenant", tenant_name = "TenantA" }
+  destination = { type = "service", tenant_name = "TenantB", service_name = "storage", endpoints = [%s] }
+  rules       = [%s]
+}
+`, endpoints, rules)
+}
+
+// fakeRules returns the rules the fake FM holds for np1, as sorted keys.
+func fakeRules(f *fakeFM) []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	keys := []string{}
+	for _, p := range f.policies["fab1"] {
+		if p.Policy.Name == "np1" && p.Spec.Traffic != nil {
+			for _, r := range p.Spec.Traffic.Rules {
+				keys = append(keys, ruleKey(r))
+			}
+		}
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func checkFakeRules(f *fakeFM, want ...string) tfresource.TestCheckFunc {
+	return func(*terraform.State) error {
+		sort.Strings(want)
+		if got := fakeRules(f); strings.Join(got, " ") != strings.Join(want, " ") {
+			return fmt.Errorf("FM rules = %v, want %v", got, want)
+		}
+		return nil
+	}
+}
+
+func checkNoTraffic(f *fakeFM, method, path string) tfresource.TestCheckFunc {
+	return checkLastBody(f, method, path, func(b map[string]any) error {
+		if _, ok := b["spec"].(map[string]any)["traffic"]; ok {
+			return fmt.Errorf("%s %s sent a traffic block: %v", method, path, b["spec"])
+		}
+		return nil
+	})
+}
+
+func TestNetworkPolicyResource_Rules(t *testing.T) {
+	f := newFakeFM(t)
+	addr := "fabricapi_network_policy.p"
+	all := ruleTCP443 + ", " + ruleUDPDeny + ", " + ruleICMP
+	tfresource.UnitTest(t, tfresource.TestCase{
+		ProtoV6ProviderFactories: f.factories(),
+		Steps: []tfresource.TestStep{
+			{
+				// The fake answers port 443 as a number, as FM does; the plan
+				// after apply must still be empty.
+				Config: networkPolicyRulesConfig(f, `"10.0.0.1/32"`, all),
+				Check: tfresource.ComposeAggregateTestCheckFunc(
+					tfresource.TestCheckResourceAttr(addr, "rules.#", "3"),
+					tfresource.TestCheckResourceAttr(addr, "rules.0.action", "allow"),
+					tfresource.TestCheckResourceAttr(addr, "rules.1.source_port", "53"),
+					tfresource.TestCheckNoResourceAttr(addr, "rules.2.port"),
+					checkLastBody(f, http.MethodPost, "/fabrics/fab1/networkpolicy", func(b map[string]any) error {
+						got, _ := json.Marshal(b["spec"].(map[string]any)["traffic"])
+						want := `{"rules":[{"action":"allow","port":"443","protocol":"tcp"},{"action":"deny","port":"8000-8100","protocol":"udp","sourcePort":"53"},{"action":"allow","protocol":"icmp"}]}`
+						if string(got) != want {
+							return fmt.Errorf("create traffic =\n%s\nwant\n%s", got, want)
+						}
+						return nil
+					}),
+				),
+			},
+			{
+				// Adding an endpoint is still an in-place PATCH, and it sends no
+				// rules, so FM keeps the ones it has.
+				Config: networkPolicyRulesConfig(f, `"10.0.0.1/32", "10.0.0.2/32"`, all),
+				ConfigPlanChecks: tfresource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{plancheck.ExpectResourceAction(addr, plancheck.ResourceActionUpdate)},
+				},
+				Check: tfresource.ComposeAggregateTestCheckFunc(
+					checkNoTraffic(f, http.MethodPatch, "/fabrics/fab1/networkpolicy/np1"),
+					checkFakeRules(f, "tcp|443||allow", "udp|8000-8100|53|deny", "icmp|||allow"),
+				),
+			},
+			{
+				// FM cannot change a rule: a changed rule replaces the policy.
+				Config: networkPolicyRulesConfig(f, `"10.0.0.1/32", "10.0.0.2/32"`, ruleTCP8443+", "+ruleUDPDeny+", "+ruleICMP),
+				ConfigPlanChecks: tfresource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{plancheck.ExpectResourceAction(addr, plancheck.ResourceActionDestroyBeforeCreate)},
+				},
+				Check: tfresource.ComposeAggregateTestCheckFunc(
+					checkCalls(f, http.MethodDelete, "/fabrics/fab1/networkpolicy/np1", 1),
+					checkFakeRules(f, "tcp|8443||allow", "udp|8000-8100|53|deny", "icmp|||allow"),
+				),
+			},
+			{
+				ResourceName:      addr,
+				ImportState:       true,
+				ImportStateId:     "fab1/np1",
+				ImportStateVerify: true,
+			},
+			{
+				// Dropping the rules replaces the policy with one that covers
+				// all traffic, created without a traffic block.
+				Config: networkPolicyConfig(f, "tenant", "", `"10.0.0.1/32", "10.0.0.2/32"`),
+				ConfigPlanChecks: tfresource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{plancheck.ExpectResourceAction(addr, plancheck.ResourceActionDestroyBeforeCreate)},
+				},
+				Check: tfresource.ComposeAggregateTestCheckFunc(
+					tfresource.TestCheckNoResourceAttr(addr, "rules.#"),
+					checkNoTraffic(f, http.MethodPost, "/fabrics/fab1/networkpolicy"),
+					checkFakeRules(f),
+				),
+			},
+		},
+	})
+}
+
+func TestNetworkPolicyResource_RulesChangedInONES(t *testing.T) {
+	f := newFakeFM(t)
+	addr := "fabricapi_network_policy.p"
+	config := networkPolicyRulesConfig(f, `"10.0.0.1/32"`, ruleTCP443+", "+ruleUDPDeny)
+	setRules := func(rules ...NetworkPolicyRule) func() {
+		return func() {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			f.policies["fab1"][0].Spec.Traffic = &NetworkPolicyTraffic{Rules: rules}
+		}
+	}
+	tfresource.UnitTest(t, tfresource.TestCase{
+		ProtoV6ProviderFactories: f.factories(),
+		Steps: []tfresource.TestStep{
+			{Config: config},
+			{
+				// The same rules in another order and form: nothing to do.
+				PreConfig: setRules(
+					NetworkPolicyRule{Protocol: "UDP", Port: "8000-8100", SourcePort: "53", Action: "DENY"},
+					NetworkPolicyRule{Protocol: "tcp", Port: "443", Action: "permit"}),
+				Config:   config,
+				PlanOnly: true,
+			},
+			{
+				// FM's other spellings of a range and of the actions: nothing to do.
+				PreConfig: setRules(
+					NetworkPolicyRule{Protocol: "udp", Port: "8000:8100", SourcePort: "53", Action: "drop"},
+					NetworkPolicyRule{Protocol: "tcp", Port: "443", Action: "accept"}),
+				Config:   config,
+				PlanOnly: true,
+			},
+			{
+				// A rule added in ONES shows in the plan, and apply puts back
+				// the configured rules.
+				PreConfig: setRules(
+					NetworkPolicyRule{Protocol: "tcp", Port: "443", Action: "allow"},
+					NetworkPolicyRule{Protocol: "udp", Port: "8000-8100", SourcePort: "53", Action: "deny"},
+					NetworkPolicyRule{Protocol: "tcp", Port: "22", Action: "allow"}),
+				Config: config,
+				ConfigPlanChecks: tfresource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{plancheck.ExpectResourceAction(addr, plancheck.ResourceActionDestroyBeforeCreate)},
+				},
+				Check: checkFakeRules(f, "tcp|443||allow", "udp|8000-8100|53|deny"),
+			},
+		},
+	})
+}
+
+func TestNetworkPolicyResource_RuleValidation(t *testing.T) {
+	f := newFakeFM(t)
+	cases := []struct{ rules, err string }{
+		{`{ protocol = "icmp", port = "8" }`, `rules\[0\]\s+is\s+an\s+icmp\s+rule`},
+		{`{ protocol = "icmp", source_port = "8" }`, `rules\[0\]\s+is\s+an\s+icmp\s+rule`},
+		{`{ protocol = "tcp", port = "70000" }`, `is\s+not\s+a\s+port\s+from\s+1\s+to\s+65535`},
+		{`{ protocol = "tcp", source_port = "0" }`, `is\s+not\s+a\s+port\s+from\s+1\s+to\s+65535`},
+		{`{ protocol = "tcp", port = "9000-8000" }`, `must\s+run\s+from\s+the\s+lower\s+port\s+to\s+the\s+higher`},
+		{`{ protocol = "tcp", port = "443" }, { protocol = "tcp", port = "443", action = "allow" }`, `rules\[1\]\s+matches\s+the\s+same\s+traffic\s+as\s+rules\[0\]`},
+		{`{ protocol = "tcp", port = "443" }, { protocol = "tcp", port = "443", action = "deny" }`, `rules\[1\]\s+matches\s+the\s+same\s+traffic\s+as\s+rules\[0\]`},
+		{`{ protocol = "sctp" }`, `value\s+must\s+be\s+one\s+of`},
+		{`{ protocol = "tcp", action = "permit" }`, `value\s+must\s+be\s+one\s+of`},
+		{``, `must\s+contain\s+at\s+least\s+1`},
+	}
+	var steps []tfresource.TestStep
+	for _, c := range cases {
+		steps = append(steps, tfresource.TestStep{
+			Config:      networkPolicyRulesConfig(f, `"10.0.0.1/32"`, c.rules),
+			ExpectError: regexp.MustCompile(c.err),
+		})
+	}
+	tfresource.UnitTest(t, tfresource.TestCase{ProtoV6ProviderFactories: f.factories(), Steps: steps})
+	if n := len(f.calls(http.MethodPost, "")); n != 0 {
+		t.Fatalf("invalid rules must fail before any request; %d POSTs sent", n)
+	}
 }
 
 // ------------------------------------------------------------------- webhooks
@@ -692,9 +895,15 @@ func TestTenantDhcpRetryResource_ReportsFMErrors(t *testing.T) {
 
 func TestFMDataSources(t *testing.T) {
 	f := newFakeFM(t)
-	f.policies["fab1"] = []NetworkPolicy{newNetworkPolicy("np1",
+	np1 := newNetworkPolicy("np1",
 		NetworkPolicySide{Type: "TENANT", TenantName: "A"},
-		NetworkPolicySide{Type: "service", TenantName: "B", ServiceName: "storage", Endpoints: []string{"10.0.0.2/32", "10.0.0.1/32"}})}
+		NetworkPolicySide{Type: "service", TenantName: "B", ServiceName: "storage", Endpoints: []string{"10.0.0.2/32", "10.0.0.1/32"}})
+	np1.Spec.Traffic = &NetworkPolicyTraffic{Rules: []NetworkPolicyRule{
+		{Protocol: "TCP", Port: "443", Action: "permit"},
+		{Protocol: "udp", Port: "8000-8100", SourcePort: "53", Action: "deny"},
+	}}
+	np2 := newNetworkPolicy("np2", NetworkPolicySide{Type: "tenant", TenantName: "A"}, NetworkPolicySide{Type: "tenant", TenantName: "C"})
+	f.policies["fab1"] = []NetworkPolicy{np1, np2}
 	f.global["w1"] = &WebhookRegistration{WebhookID: "w1", CallbackURL: "https://x", Enabled: true, EventTypes: []string{"fabric.deploy"}, Filters: &WebhookFilters{FabricNames: []string{"fab1"}, TenantNames: []string{}}}
 	lease := int64(300)
 	f.ipam["fab1"] = IpamConfig{EnableIpam: true, Dhcp: &IpamDhcpConfig{Enabled: true, LeaseTimeSeconds: &lease}}
@@ -735,7 +944,14 @@ data "fabricapi_rail_cidr_pools" "r" {}
 data "fabricapi_rail_cidr_pool" "r0" { rail_name = "r0" }
 `,
 			Check: tfresource.ComposeAggregateTestCheckFunc(
-				tfresource.TestCheckResourceAttr("data.fabricapi_network_policies.p", "policies.#", "1"),
+				tfresource.TestCheckResourceAttr("data.fabricapi_network_policies.p", "policies.#", "2"),
+				tfresource.TestCheckResourceAttr("data.fabricapi_network_policies.p", "policies.0.rules.#", "2"),
+				tfresource.TestCheckResourceAttr("data.fabricapi_network_policies.p", "policies.0.rules.0.protocol", "tcp"),
+				tfresource.TestCheckResourceAttr("data.fabricapi_network_policies.p", "policies.0.rules.0.port", "443"),
+				tfresource.TestCheckResourceAttr("data.fabricapi_network_policies.p", "policies.0.rules.0.action", "allow"),
+				tfresource.TestCheckNoResourceAttr("data.fabricapi_network_policies.p", "policies.0.rules.0.source_port"),
+				tfresource.TestCheckResourceAttr("data.fabricapi_network_policies.p", "policies.0.rules.1.source_port", "53"),
+				tfresource.TestCheckResourceAttr("data.fabricapi_network_policies.p", "policies.1.rules.#", "0"),
 				tfresource.TestCheckResourceAttr("data.fabricapi_network_policies.p", "policies.0.source.type", "tenant"),
 				tfresource.TestCheckResourceAttr("data.fabricapi_network_policies.p", "policies.0.destination.endpoints.0", "10.0.0.2/32"),
 				tfresource.TestCheckResourceAttr("data.fabricapi_webhooks.w", "webhooks.0.filter_fabric_names.0", "fab1"),

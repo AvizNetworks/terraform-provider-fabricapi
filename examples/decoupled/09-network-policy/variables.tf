@@ -46,3 +46,14 @@ variable "destination_endpoints" {
   type        = list(string)
   default     = []
 }
+
+variable "rules" {
+  description = "Traffic rules. Leave empty to allow all traffic from source to destination. Fabric Manager applies rules on fabrics with DPUs only."
+  type = list(object({
+    protocol    = string           # tcp, udp or icmp
+    port        = optional(string) # destination port or range, e.g. "443" or "8000-8100"
+    source_port = optional(string)
+    action      = optional(string) # allow (default) or deny
+  }))
+  default = []
+}

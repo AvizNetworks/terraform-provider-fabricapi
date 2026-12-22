@@ -13,9 +13,10 @@ provider "fabricapi" {
   #   FABRIC_API_AUTH_ENDPOINT, FABRIC_NAME
 }
 
-# Allows traffic from a source (a whole tenant, or service endpoints) to a destination.
-# Fabric Manager pushes the config to the devices before answering. Adding endpoints
-# updates the policy in place; removing any (or changing a side) replaces it.
+# Allows traffic from a source (a whole tenant, or service endpoints) to a destination,
+# optionally only the traffic the rules match. Fabric Manager pushes the config to the
+# devices before answering. Adding endpoints updates the policy in place; removing any,
+# changing a side, or any change to the rules replaces it.
 resource "fabricapi_network_policy" "this" {
   fabric_name = var.fabric_name != "" ? var.fabric_name : null
   name        = var.policy_name
@@ -32,6 +33,8 @@ resource "fabricapi_network_policy" "this" {
     service_name = var.service_name != "" ? var.service_name : null
     endpoints    = length(var.destination_endpoints) > 0 ? var.destination_endpoints : null
   }
+
+  rules = length(var.rules) > 0 ? var.rules : null
 }
 
 data "fabricapi_network_policies" "all" {

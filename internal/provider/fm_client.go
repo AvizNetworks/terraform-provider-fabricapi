@@ -198,14 +198,56 @@ type NetworkPolicySide struct {
 	Endpoints   []string `json:"endpoints,omitempty"`
 }
 
+// NetworkPolicyPort is a port ("443") or an inclusive range ("8000-8100"). It
+// is sent as a string; Fabric Manager answers a single port as a JSON number
+// and a range as a string, so it reads both.
+type NetworkPolicyPort string
+
+// UnmarshalJSON accepts a string, a number or null.
+func (p *NetworkPolicyPort) UnmarshalJSON(data []byte) error {
+	var v any
+	if err := json.Unmarshal(data, &v); err != nil {
+		return err
+	}
+	switch v := v.(type) {
+	case nil:
+		*p = ""
+	case string:
+		*p = NetworkPolicyPort(strings.TrimSpace(v))
+	case float64:
+		*p = NetworkPolicyPort(strconv.FormatFloat(v, 'f', -1, 64))
+	default:
+		return fmt.Errorf("port: want a number or a string, got %s", data)
+	}
+	return nil
+}
+
+// NetworkPolicyRule matches traffic by protocol and port, and allows or denies
+// it. An empty Port or SourcePort matches every port; an empty Action allows.
+type NetworkPolicyRule struct {
+	Protocol   string            `json:"protocol"`
+	Port       NetworkPolicyPort `json:"port,omitempty"`
+	SourcePort NetworkPolicyPort `json:"sourcePort,omitempty"`
+	Action     string            `json:"action,omitempty"`
+}
+
+// NetworkPolicyTraffic holds a policy's traffic rules. Fabric Manager refuses
+// a traffic block without rules, so a policy without rules sends none.
+type NetworkPolicyTraffic struct {
+	Rules []NetworkPolicyRule `json:"rules"`
+}
+
 // NetworkPolicy is the request body for create/patch and one entry of the list.
+// Traffic is nil on a policy without rules, which covers all traffic from
+// source to destination.
 type NetworkPolicy struct {
 	Policy struct {
 		Name string `json:"name"`
 	} `json:"policy"`
 	Spec struct {
-		Source      NetworkPolicySide `json:"source"`
-		Destination NetworkPolicySide `json:"destination"`
+		Source      NetworkPolicySide     `json:"source"`
+		Destination NetworkPolicySide     `json:"destination"`
+		Traffic     *NetworkPolicyTraffic `json:"traffic,omitempty"`
 	} `json:"spec"`
 }
 
@@ -252,7 +294,8 @@ func (c *APIClient) CreateNetworkPolicy(ctx context.Context, fabricName string, 
 }
 
 // PatchNetworkPolicy: PATCH /fabrics/{fabric}/networkpolicy/{name}. Adds the
-// endpoints in p to the existing policy; FM cannot remove endpoints. FM checks
+// endpoints in p to the existing policy; FM cannot remove endpoints or rules,
+// and p carries no rules, so the policy's rules stay as they are. FM checks
 // the body with its create-time validation, so p must carry policy.name.
 func (c *APIClient) PatchNetworkPolicy(ctx context.Context, fabricName string, p NetworkPolicy) error {
 	_, err := doFMJSON(ctx, c, http.MethodPatch, fmPath("fabrics", fabricName, "networkpolicy", p.Policy.Name), nil, p, nil)

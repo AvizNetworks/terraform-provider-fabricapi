@@ -333,3 +333,85 @@ func TestRailCidrPools_DecodeJSON(t *testing.T) {
 		t.Fatalf("expected INVALID_RAIL, got %v", err)
 	}
 }
+
+func TestNetworkPolicyPort_ReadsNumbersAndStrings(t *testing.T) {
+	var r NetworkPolicyRule
+	if err := json.Unmarshal([]byte(`{"protocol":"tcp","port":443,"sourcePort":"8000-8100"}`), &r); err != nil {
+		t.Fatal(err)
+	}
+	if r.Port != "443" || r.SourcePort != "8000-8100" {
+		t.Fatalf("port = %q, sourcePort = %q", r.Port, r.SourcePort)
+	}
+	r = NetworkPolicyRule{}
+	if err := json.Unmarshal([]byte(`{"protocol":"icmp","port":null}`), &r); err != nil || r.Port != "" {
+		t.Fatalf("null port: %q, %v", r.Port, err)
+	}
+	if err := json.Unmarshal([]byte(`{"protocol":"tcp","port":true}`), &r); err == nil {
+		t.Fatal("a boolean port must be an error")
+	}
+}
+
+func TestNetworkPolicy_SendsTrafficOnlyWithRules(t *testing.T) {
+	p := newNetworkPolicy("np", NetworkPolicySide{Type: "tenant", TenantName: "A"}, NetworkPolicySide{Type: "tenant", TenantName: "B"})
+	raw, _ := json.Marshal(p)
+	if strings.Contains(string(raw), "traffic") {
+		t.Fatalf("a policy without rules must send no traffic block: %s", raw)
+	}
+	p.Spec.Traffic = &NetworkPolicyTraffic{Rules: []NetworkPolicyRule{
+		{Protocol: "tcp", Port: "443", Action: "allow"},
+		{Protocol: "udp", Port: "8000-8100", SourcePort: "53", Action: "deny"},
+		{Protocol: "icmp"},
+	}}
+	raw, _ = json.Marshal(p.Spec.Traffic)
+	want := `{"rules":[{"protocol":"tcp","port":"443","action":"allow"},{"protocol":"udp","port":"8000-8100","sourcePort":"53","action":"deny"},{"protocol":"icmp"}]}`
+	if string(raw) != want {
+		t.Fatalf("traffic =\n%s\nwant\n%s", raw, want)
+	}
+}
+
+func TestCheckPortRange(t *testing.T) {
+	for _, s := range []string{"1", "443", "65535", "8000-8100", "443-443"} {
+		if err := checkPortRange(s); err != nil {
+			t.Errorf("%q: %v", s, err)
+		}
+	}
+	for _, s := range []string{"", "0", "65536", "08", "+1", "-1", "1-", "100-99", "1-2-3", "a", " 443", "443 ", "1-65536"} {
+		if err := checkPortRange(s); err == nil {
+			t.Errorf("%q: want an error", s)
+		}
+	}
+}
+
+func TestSameRules(t *testing.T) {
+	config := []NetworkPolicyRule{{Protocol: "tcp", Port: "443", Action: "allow"}, {Protocol: "udp", Port: "53", Action: "deny"}}
+	// FM's answer: other order, other case, "permit", no action.
+	fm := []NetworkPolicyRule{{Protocol: "UDP", Port: "53", Action: "DENY"}, {Protocol: "tcp", Port: "443", Action: "permit"}}
+	if !sameRules(config, fm) {
+		t.Fatal("the same rules in another order and form must match")
+	}
+	if !sameRules([]NetworkPolicyRule{{Protocol: "icmp", Action: "allow"}}, []NetworkPolicyRule{{Protocol: "icmp"}}) {
+		t.Fatal("no action must match allow")
+	}
+	if sameRules(config, []NetworkPolicyRule{{Protocol: "tcp", Port: "8443"}, {Protocol: "udp", Port: "53", Action: "deny"}}) {
+		t.Fatal("a changed port must not match")
+	}
+	if sameRules(config, config[:1]) || !sameRules(nil, nil) {
+		t.Fatal("rule counts")
+	}
+	// FM's other spellings of any port, a range and an action.
+	var icmp NetworkPolicyRule
+	if err := json.Unmarshal([]byte(`{"protocol":"icmp","port":0}`), &icmp); err != nil {
+		t.Fatal(err)
+	}
+	config = []NetworkPolicyRule{{Protocol: "icmp"}, {Protocol: "tcp"}, {Protocol: "udp", Port: "8000-8100", SourcePort: "53", Action: "deny"}}
+	fm = []NetworkPolicyRule{icmp, {Protocol: "tcp", Port: "any", SourcePort: "*", Action: "accept"}, {Protocol: "udp", Port: "8000:8100", SourcePort: "53", Action: "drop"}}
+	if !sameRules(config, fm) {
+		t.Fatalf("FM's other spellings must match: %v", fm)
+	}
+	if !sameRules([]NetworkPolicyRule{{Protocol: "tcp", Port: "22", Action: "deny"}}, []NetworkPolicyRule{{Protocol: "tcp", Port: "22", Action: "reject"}}) {
+		t.Fatal("reject must match deny")
+	}
+	if sameRules([]NetworkPolicyRule{{Protocol: "tcp", Port: "443"}}, []NetworkPolicyRule{{Protocol: "tcp", Port: "443", Action: "drop"}}) {
+		t.Fatal("drop must not match allow")
+	}
+}
