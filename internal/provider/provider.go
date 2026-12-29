@@ -217,6 +217,9 @@ func (p *FabricAPIProvider) Resources(ctx context.Context) []func() resource.Res
 		NewFabricSettingsResource,
 		NewCableProfileGlobalResource,
 		NewCableProfileSwitchResource,
+		NewDot1xConfigResource,
+		NewDot1xSyncResource,
+		NewDot1xReauthenticateResource,
 	}
 }
 
@@ -246,5 +249,8 @@ func (p *FabricAPIProvider) DataSources(ctx context.Context) []func() datasource
 		NewFabricInventoryPortsDataSource,
 		NewFabricInventoryHostsDataSource,
 		NewSwitchPfcDataSource,
+		NewDot1xDriftDataSource,
+		NewDot1xSessionsDataSource,
+		NewDot1xRadiusExportDataSource,
 	}
 }

@@ -46,6 +46,10 @@ type TenantResourceModel struct {
 	OperationID    types.String `tfsdk:"operation_id"`
 	ID             types.String `tfsdk:"id"`
 
+	// "static" or "dynamic" (802.1X). Optional: unset keeps the create request unchanged and
+	// takes Fabric Manager's choice (static).
+	AllocationMode types.String `tfsdk:"allocation_mode"`
+
 	// Read-only, from GET /tenants and GET /tenants/{tenantName}. UFM-only; zero/empty on NMXC fabrics.
 	PKeyValue           types.String `tfsdk:"pkey_value"`
 	UFMAllocatedPorts   types.Int64  `tfsdk:"ufm_allocated_ports"`
@@ -172,6 +176,20 @@ func (r *TenantResource) Schema(ctx context.Context, req resource.SchemaRequest,
 					stringplanmodifier.UseStateForUnknown(),
 				},
 			},
+			"allocation_mode": schema.StringAttribute{
+				MarkdownDescription: "How the tenant's east-west leaf ports join its VRF: `static` (Fabric Manager binds them) or `dynamic` " +
+					"(the ports run 802.1X and the RADIUS server names the VRF; needs an applied `fabricapi_dot1x_config` on the fabric). " +
+					"If unset, Fabric Manager uses `static` and this attribute shows it. Changing it on an existing tenant calls " +
+					"`PATCH /fabrics/{fabric}/tenants/{tenant}/allocation-mode`, which Fabric Manager allows only while no server is allocated to the tenant.",
+				Optional: true,
+				Computed: true,
+				Validators: []validator.String{
+					stringvalidator.OneOf("static", "dynamic"),
+				},
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.UseStateForUnknown(),
+				},
+			},
 
 			"pkey_value": schema.StringAttribute{
 				MarkdownDescription: "Read-only, UFM PKey value.",
@@ -242,7 +260,8 @@ func (r *TenantResource) ModifyPlan(ctx context.Context, req resource.ModifyPlan
 		plan.Description.ValueString() == state.Description.ValueString() &&
 		!plan.MaxGpusAllowed.IsUnknown() && !state.MaxGpusAllowed.IsUnknown() &&
 		!plan.MaxGpusAllowed.IsNull() && !state.MaxGpusAllowed.IsNull() &&
-		plan.MaxGpusAllowed.ValueInt64() == state.MaxGpusAllowed.ValueInt64() {
+		plan.MaxGpusAllowed.ValueInt64() == state.MaxGpusAllowed.ValueInt64() &&
+		(plan.AllocationMode.IsUnknown() || plan.AllocationMode.Equal(state.AllocationMode)) {
 		resp.Diagnostics.AddWarning(
 			"Tenant already managed",
 			fmt.Sprintf(
@@ -369,6 +388,11 @@ func (r *TenantResource) Create(ctx context.Context, req resource.CreateRequest,
 		Description:    strings.TrimSpace(data.Description.ValueString()),
 		MaxGpusAllowed: int(data.MaxGpusAllowed.ValueInt64()),
 	}
+	requestedMode := ""
+	if !data.AllocationMode.IsNull() && !data.AllocationMode.IsUnknown() {
+		requestedMode = data.AllocationMode.ValueString()
+		tenantReq.AllocationMode = requestedMode
+	}
 
 	prefer := "respond-sync"
 	if !data.Prefer.IsNull() && strings.TrimSpace(data.Prefer.ValueString()) != "" {
@@ -485,6 +509,9 @@ func (r *TenantResource) Create(ctx context.Context, req resource.CreateRequest,
 			if resp.Diagnostics.HasError() {
 				return
 			}
+			if tenantInfo.AllocationMode != "" {
+				data.AllocationMode = types.StringValue(tenantInfo.AllocationMode)
+			}
 		}
 	} else {
 		// Async+webhook: we don't block on a read here, so there are no real UFM/NMXC values yet.
@@ -520,6 +547,15 @@ func (r *TenantResource) Create(ctx context.Context, req resource.CreateRequest,
 		return
 	}
 	data.WebhookEvents = evList
+
+	// Known after apply: what Fabric Manager reported, else what was asked for, else its default.
+	if data.AllocationMode.IsNull() || data.AllocationMode.IsUnknown() {
+		if requestedMode != "" {
+			data.AllocationMode = types.StringValue(requestedMode)
+		} else {
+			data.AllocationMode = types.StringValue("static")
+		}
+	}
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
@@ -565,6 +601,13 @@ func (r *TenantResource) Read(ctx context.Context, req resource.ReadRequest, res
 	data.Description = types.StringValue(result.Description)
 	data.MaxGpusAllowed = types.Int64Value(int64(result.MaxGpusAllowed))
 
+	// A Fabric Manager without 802.1X support does not report the mode; its tenants are static.
+	if result.AllocationMode != "" {
+		data.AllocationMode = types.StringValue(result.AllocationMode)
+	} else if data.AllocationMode.IsNull() || data.AllocationMode.IsUnknown() {
+		data.AllocationMode = types.StringValue("static")
+	}
+
 	// Keep the read-only UFM/NMXC fields in sync with the backend on every refresh.
 	resp.Diagnostics.Append(setUFMNMXCFields(ctx, &data, result)...)
 	if resp.Diagnostics.HasError() {
@@ -575,11 +618,52 @@ func (r *TenantResource) Read(ctx context.Context, req resource.ReadRequest, res
 }
 
 func (r *TenantResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
-	resp.Diagnostics.AddError(
-		"Tenant update not supported",
-		"The Fabric API does not support updating tenant properties. "+
-			"Changing description or max_gpus_allowed requires recreating the tenant.",
-	)
+	var plan, state TenantResourceModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	// allocation_mode is the only attribute Fabric Manager can change in place. Any other change
+	// is refused exactly as before.
+	modeChanged := !plan.AllocationMode.IsUnknown() && !plan.AllocationMode.IsNull() &&
+		!plan.AllocationMode.Equal(state.AllocationMode)
+	if !modeChanged || !tenantOnlyAllocationModeChanged(&plan, &state) {
+		resp.Diagnostics.AddError(
+			"Tenant update not supported",
+			"The Fabric API does not support updating tenant properties. "+
+				"Changing description or max_gpus_allowed requires recreating the tenant.",
+		)
+		return
+	}
+
+	fabricName := resolveFabricName(r.client.Fabric, state.FabricName)
+	mode, err := r.client.SetTenantAllocationMode(ctx, fabricName, state.TenantName.ValueString(), plan.AllocationMode.ValueString())
+	if err != nil {
+		resp.Diagnostics.AddError("Unable to change tenant allocation mode", err.Error())
+		return
+	}
+	if mode == "" {
+		mode = plan.AllocationMode.ValueString()
+	}
+	// Everything else stays as it is in state.
+	state.AllocationMode = types.StringValue(mode)
+	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+}
+
+// tenantOnlyAllocationModeChanged reports whether every attribute other than
+// allocation_mode is the same in plan and state (computed read-only ones aside).
+func tenantOnlyAllocationModeChanged(plan, state *TenantResourceModel) bool {
+	same := func(a, b attr.Value) bool { return a.IsUnknown() || a.Equal(b) }
+	return same(plan.TenantName, state.TenantName) &&
+		same(plan.Description, state.Description) &&
+		same(plan.MaxGpusAllowed, state.MaxGpusAllowed) &&
+		same(plan.FabricName, state.FabricName) &&
+		same(plan.Prefer, state.Prefer) &&
+		same(plan.WebhooksEnabled, state.WebhooksEnabled) &&
+		same(plan.WebhookURL, state.WebhookURL) &&
+		same(plan.WebhookEvents, state.WebhookEvents)
 }
 
 func (r *TenantResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
