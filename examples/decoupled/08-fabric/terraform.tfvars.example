@@ -13,7 +13,13 @@ su_config = {
   # ({"0" = "2"} in this case), since the API requires both fields with the same data.
   hosts_per_su = "{0:2}"
   tenant_ctrl  = "ones"
-  # node_type = "gb200"  # optional — leave unset for the default ("dgx")
+  # node_type = "hgx_32" # optional — "hgx_32"/"hgx_64" (H100), "b300_32"/"b300_64", "gb200",
+  #                      # "gb300", "rtxpro_4"/"rtxpro_8", "vr_nvl72" (Vera Rubin, Aviz RA 1.0 only).
+  #                      # Leave unset for the legacy default ("dgx").
+  # Rack-scale node types (gb200, gb300, vr_nvl72) need rack_host_map, plus hosts_per_su as the
+  # same data in JSON, e.g. for Vera Rubin (14 racks per SU, 1-18 nodes each):
+  #   rack_host_map = { "0" = { rack1 = "1", rack2 = "1", ..., rack14 = "1" } }
+  #   hosts_per_su  = "{\"0\":{\"rack1\":\"1\",\"rack2\":\"1\",...,\"rack14\":\"1\"}}"
 }
 
 network_config = {
@@ -26,16 +32,50 @@ network_config = {
   # su_config.tenant_control = "external", starting_subnet_tenants is also required.
   # enable_north_south_networking = true
   # ns_operating_system           = "cumulus" # or "sonic" — must match the real devices' OS
-  # ns_bgp_mode                   = "numbered" # default; "unnumbered" sets BGP_U: true in the YAML (fabric-wide)
+  # ns_bgp_mode                   = "numbered" # default (unnumbered with dpu_hbn); "unnumbered" sets BGP_U: true in the YAML (fabric-wide)
   # starting_subnet_cpu           = "10.2"    # required when enable_north_south_networking is true
   # dedicated_storage             = true      # optional; requires starting_subnet_storage
   # starting_subnet_storage       = "10.3"
+  # gateway                       = true      # optional; Aviz gateway on the border leafs (needs N-S)
+
+  # NVIDIA SpX RA only (type = "NVIDIA SpX RA"):
+  # nico_enabled      = true   # NICo manages the DPUs (needs N-S); turns on dpu_hbn + BGP unnumbered
+  # ew_config_manager = "NVCM" # NVCM configures the E-W switches (Ethernet E-W)
 }
+
+# NICo / NVCM settings (NVIDIA SpX RA only) — set only with nico_enabled / ew_config_manager
+# = "NVCM" above. They are saved after the fabric is created and before it is deployed.
+# nico = {
+#   api_url         = "http://10.0.0.1:18388"
+#   token_url       = "http://10.0.0.1:18082/realms/nico/protocol/openid-connect/token"
+#   client_id       = "nico-api"
+#   client_secret   = "..."
+#   provider_org    = "provider-org"
+#   tenant_org      = "tenant-org"
+#   # site_id       = "..."  # only when NICo has several sites (the error lists them)
+#   server_machines = { "hgx-su00-h00" = "SERIAL1", "hgx-su00-h01" = "SERIAL2" } # ID or serial
+# }
+# nvcm = {
+#   nautobot_url      = "https://nautobot.example"
+#   nautobot_token    = "..."
+#   workflow_url      = "https://nvcm-workflow.example"
+#   render_url        = "https://nvcm-render.example"
+#   # auth_mode       = "OAUTH2" # then token_url, client_id, client_secret (scope, audience optional)
+#   nautobot_location = "dc1"
+# }
 
 # Set to true to also push the generated config to real switches and mark the fabric
 # Deployed (fabricapi_fabric_deploy). Leave false to only design/review (Draft).
 deploy              = false
 # deployment_type   = "DEFAULT"  # DEFAULT | PARTIAL_CONFIG | BROWNFIELD
+
+# Only used when deploy = true and network_config.gateway = true. List gateway-00 in devices
+# with its IP, username and password: ONES logs in to the gateway with them. Optional overrides:
+# gateway_deploy = {
+#   # api_token     = "..."   # log in with an API token instead
+#   # management_port = 8090
+#   # tls_verify      = false
+# }
 
 # Only used when deploy = true. Two ways to supply device credentials — pick one:
 #

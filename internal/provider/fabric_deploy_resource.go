@@ -7,13 +7,17 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/listplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/objectplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-framework/types/basetypes"
 	"gopkg.in/yaml.v3"
 )
 
@@ -25,6 +29,8 @@ func NewFabricDeployResource() resource.Resource {
 
 // FabricDeployResource performs the same sequence as the ONES UI's "Deploy Fabric" button,
 // against a fabric already created via fabricapi_fabric:
+//  0. Pre-checks, matching the UI's Deploy-page gates (see fabric_deploy_checks.go):
+//     NICo / NVCM set up when the fabric uses them, and the gateway's API token and device.
 //  1. POST {config_endpoint}/api/config/uploadip           -> fill in real IP/username/password for each device
 //  2. POST {config_endpoint}/api/config/validateswitch     -> SSH-validate spine/leaf devices (must all succeed)
 //  3. POST {config_endpoint}/api/config/validateserver     -> SSH-validate host/DPU devices (must all succeed)
@@ -81,6 +87,7 @@ type FabricDeployResourceModel struct {
 	DeploymentType types.String `tfsdk:"deployment_type"`
 	Devices        types.List   `tfsdk:"devices"`
 	CustomYaml     types.String `tfsdk:"custom_yaml"`
+	Gateway        types.Object `tfsdk:"gateway"`
 
 	ID types.String `tfsdk:"id"`
 }
@@ -91,7 +98,7 @@ func (r *FabricDeployResource) Metadata(ctx context.Context, req resource.Metada
 
 func (r *FabricDeployResource) Schema(ctx context.Context, req resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "Deploys a fabric created by fabricapi_fabric: uploads real device credentials, validates switches and servers over SSH (hard-fails on any failure, matching the ONES UI's Deploy-button gate), pushes credentials to inventory, pushes the generated config to the real switches, then marks the fabric Deployed. Requires provider `config_endpoint`. Does not implement the UFM/NMX/border-leaf-port conditional flows. There is no known \"undeploy\" API, so destroy only removes this resource from Terraform state — the fabric remains Deployed in ONES.",
+		MarkdownDescription: "Deploys a fabric created by fabricapi_fabric: uploads real device credentials, validates switches and servers over SSH (hard-fails on any failure, matching the ONES UI's Deploy-button gate), pushes credentials to inventory, pushes the generated config to the real switches, then marks the fabric Deployed. Requires provider `config_endpoint`. Before uploading anything it checks what the UI's Deploy page requires: NICo set up (settings saved, every GPU server mapped) on a NICo fabric, NVCM set up on an NVCM fabric, and, on a gateway fabric, the gateway in `devices`. Does not implement the UFM/NMX/border-leaf-port conditional flows. There is no known \"undeploy\" API, so destroy only removes this resource from Terraform state — the fabric remains Deployed in ONES.",
 		Attributes: map[string]schema.Attribute{
 			"fabric_name": schema.StringAttribute{
 				MarkdownDescription: "Name of an existing fabric to deploy (e.g. fabricapi_fabric.this.name).",
@@ -130,6 +137,30 @@ func (r *FabricDeployResource) Schema(ctx context.Context, req resource.SchemaRe
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.RequiresReplace(),
 					stringplanmodifier.UseStateForUnknown(),
+				},
+			},
+			"gateway": schema.SingleNestedAttribute{
+				MarkdownDescription: "Aviz Gateway settings, for a fabric created with `network_config.gateway = true`. The generated YAML only holds a placeholder API token (the ONES UI has the user edit it via Modify YAML before deploy); these values are written into the YAML that is deployed, which ONES also stores as the fabric's YAML. " +
+					"Optional: without it, ONES logs in to the gateway with the username and password of its row in `devices`, which replace the placeholder in the YAML. The gateway (`gateway-00`) must be listed in `devices` with its management IP and credentials; it is not SSH-validated, like in the UI.",
+				Optional: true,
+				PlanModifiers: []planmodifier.Object{
+					objectplanmodifier.RequiresReplace(),
+				},
+				Attributes: map[string]schema.Attribute{
+					"api_token": schema.StringAttribute{
+						MarkdownDescription: "API token ONES uses to log in to the gateway's management API. If unset, ONES logs in with the gateway's username and password from `devices`.",
+						Optional:            true,
+						Sensitive:           true,
+					},
+					"management_port": schema.Int64Attribute{
+						MarkdownDescription: "Gateway management API port. If unset, the YAML's value is kept (8090 by default).",
+						Optional:            true,
+						Validators:          []validator.Int64{int64validator.Between(1, 65535)},
+					},
+					"tls_verify": schema.BoolAttribute{
+						MarkdownDescription: "Verify the gateway's TLS certificate. If unset, the YAML's value is kept (false by default).",
+						Optional:            true,
+					},
 				},
 			},
 			"devices": schema.ListNestedAttribute{
@@ -195,6 +226,9 @@ func (r *FabricDeployResource) Configure(ctx context.Context, req resource.Confi
 // isSwitchDevice classifies a device as a spine/leaf switch, based on either device_type
 // or device_role — matching how validateswitch expects only leaf/spine devices.
 func isSwitchDevice(d FabricDeviceInput) bool {
+	if isGatewayDevice(d) {
+		return false
+	}
 	t := strings.ToLower(strings.TrimSpace(d.DeviceType))
 	r := strings.ToLower(strings.TrimSpace(d.DeviceRole))
 	return t == "switch" || r == "spine" || r == "leaf"
@@ -203,9 +237,20 @@ func isSwitchDevice(d FabricDeviceInput) bool {
 // isServerDevice classifies a device as a host/DPU, based on either device_type or
 // device_role — matching how validateserver expects host devices.
 func isServerDevice(d FabricDeviceInput) bool {
+	if isGatewayDevice(d) {
+		return false
+	}
 	t := strings.ToLower(strings.TrimSpace(d.DeviceType))
 	r := strings.ToLower(strings.TrimSpace(d.DeviceRole))
 	return t == "server" || t == "dpu" || t == "host" || r == "host"
+}
+
+// isGatewayDevice: the Aviz Gateway is neither a switch nor a server and is
+// not SSH-validated, like in the UI (by hostname, or role/type "gateway").
+func isGatewayDevice(d FabricDeviceInput) bool {
+	return isGatewayHostname(d.Hostname) ||
+		strings.EqualFold(strings.TrimSpace(d.DeviceType), "gateway") ||
+		strings.EqualFold(strings.TrimSpace(d.DeviceRole), "gateway")
 }
 
 // failedDeviceValidations turns a validateswitch/validateserver response into failure
@@ -416,6 +461,48 @@ func (r *FabricDeployResource) Create(ctx context.Context, req resource.CreateRe
 		})
 	}
 
+	var gw *FabricDeployGatewayModel
+	if !data.Gateway.IsNull() && !data.Gateway.IsUnknown() {
+		gw = &FabricDeployGatewayModel{}
+		resp.Diagnostics.Append(data.Gateway.As(ctx, gw, basetypes.ObjectAsOptions{})...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+	}
+	customYAML := ""
+	if !data.CustomYaml.IsNull() && !data.CustomYaml.IsUnknown() {
+		customYAML = strings.TrimSpace(data.CustomYaml.ValueString())
+	}
+
+	// Step 0: the UI's Deploy-page gates, before anything is uploaded.
+	preflightYAML := customYAML
+	if preflightYAML == "" {
+		fetched, err := r.client.GetFabricYaml(ctx, fabricName)
+		if err != nil {
+			resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Unable to fetch generated fabric YAML for %q: %s", fabricName, err))
+			return
+		}
+		preflightYAML = fetched
+	}
+	var preflightDoc yaml.Node
+	if err := yaml.Unmarshal([]byte(preflightYAML), &preflightDoc); err != nil {
+		resp.Diagnostics.AddError("YAML Parse Error", fmt.Sprintf("Unable to parse fabric YAML for %q: %s", fabricName, err))
+		return
+	}
+	problems, warnings, err := r.deployPreflight(ctx, fabricName, &preflightDoc, devices, gw)
+	if err != nil {
+		resp.Diagnostics.AddError("Client Error", err.Error())
+		return
+	}
+	for _, w := range warnings {
+		resp.Diagnostics.AddWarning("Deploy setting ignored", w)
+	}
+	if len(problems) > 0 {
+		resp.Diagnostics.AddError("Fabric not ready to deploy",
+			fmt.Sprintf("Nothing was uploaded or deployed for fabric %q:\n- %s", fabricName, strings.Join(problems, "\n- ")))
+		return
+	}
+
 	// Step 1: fill in real IPs/credentials (patches the generated YAML on disk).
 	uploadResp, err := r.client.UploadFabricDeviceIPs(ctx, fabricName, devices)
 	if err != nil {
@@ -485,7 +572,7 @@ func (r *FabricDeployResource) Create(ctx context.Context, req resource.CreateRe
 	// YAML (custom_yaml, for the "download, hand-edit, redeploy" and "deploy a YAML from
 	// elsewhere" flows), or the server's current credential-filled generated YAML otherwise.
 	var rawYAML string
-	if !data.CustomYaml.IsNull() && !data.CustomYaml.IsUnknown() && strings.TrimSpace(data.CustomYaml.ValueString()) != "" {
+	if customYAML != "" {
 		rawYAML = data.CustomYaml.ValueString()
 	} else {
 		fetched, err := r.client.GetFabricYaml(ctx, fabricName)
@@ -506,6 +593,15 @@ func (r *FabricDeployResource) Create(ctx context.Context, req resource.CreateRe
 	// Always stamp the real per-device ipAddress/Credentials in, regardless of whether this
 	// YAML was just fetched or supplied via custom_yaml — see injectDeviceCredentials.
 	injectDeviceCredentials(&doc, devices)
+	// The UI's "Modify YAML" step for the gateway: its API token, port and TLS setting.
+	injectGatewaySettings(&doc, gw, devices)
+	if missing := gatewaysWithoutLogin(&doc); len(missing) > 0 {
+		resp.Diagnostics.AddError("Gateway login not set",
+			fmt.Sprintf("The YAML for fabric %q has no API token or username/password for %s; list it in `devices` with its credentials, or set `gateway.api_token`. Device credentials were uploaded, but no config was pushed.", fabricName, strings.Join(missing, ", ")))
+		return
+	}
+	// POST /api/config also stores this YAML as the fabric's YAML on ONES, so the
+	// real gateway token is saved there too (the UI's Modify YAML edit).
 	orderedJSON, err := yamlNodeToOrderedJSON(&doc)
 	if err != nil {
 		resp.Diagnostics.AddError("YAML Parse Error", fmt.Sprintf("Unable to convert generated fabric YAML for %q to JSON: %s", fabricName, err))
