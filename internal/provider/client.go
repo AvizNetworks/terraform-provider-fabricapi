@@ -686,17 +686,24 @@ type TenantRequest struct {
 	TenantName     string
 	Description    string
 	MaxGpusAllowed int
+	// AllocationMode is "static" or "dynamic" (802.1X). Empty leaves it out of the body, so
+	// Fabric Manager picks its default (static) and the request is the same as before.
+	AllocationMode string
 }
 
 // tenantCreateAsyncFlatBody matches the async curl contract:
 // tenantName, description, maxGpusAllowed, shared (flat only).
 func tenantCreateAsyncFlatBody(t TenantRequest) map[string]any {
-	return map[string]any{
+	m := map[string]any{
 		"tenantName":     t.TenantName,
 		"description":    t.Description,
 		"maxGpusAllowed": t.MaxGpusAllowed,
 		"shared":         false,
 	}
+	if t.AllocationMode != "" {
+		m["allocationMode"] = t.AllocationMode
+	}
+	return m
 }
 
 // MarshalJSON encodes tenant create as the Fabric controller expects. Java/Jackson
@@ -720,6 +727,8 @@ func (t TenantRequest) MarshalJSON() ([]byte, error) {
 		MaxGpusAllowed int    `json:"maxGpusAllowed"`
 		// Backend sample payloads include shared; async handlers may validate incorrectly if omitted.
 		Shared bool `json:"shared"`
+		// Fabric Manager reads allocationMode from the flat body only.
+		AllocationMode string `json:"allocationMode,omitempty"`
 	}
 
 	nested := &struct {
@@ -743,6 +752,7 @@ func (t TenantRequest) MarshalJSON() ([]byte, error) {
 		MaxGPUsAllowed: t.MaxGpusAllowed,
 		MaxGpusAllowed: t.MaxGpusAllowed,
 		Shared:         false,
+		AllocationMode: t.AllocationMode,
 	})
 }
 
@@ -776,6 +786,8 @@ type TenantData struct {
 	AllotedGpus    string      `json:"allotedGpus"` // Comma-separated server names
 	FabricName     string      `json:"fabricName"`
 	Vnets          TenantVnets `json:"vnets"`
+	// AllocationMode is "static" or "dynamic"; empty on Fabric Managers without 802.1X support.
+	AllocationMode string `json:"allocationMode,omitempty"`
 
 	// UFM-specific fields (IB_EW fabrics). Empty/zero when the tenant's fabric is NMXC.
 	PKeyValue           string `json:"pkeyValue,omitempty"`
@@ -808,6 +820,7 @@ func (t *TenantData) UnmarshalJSON(data []byte) error {
 		AllotedGpus   string      `json:"allotedGpus"`
 		FabricName    string      `json:"fabricName"`
 		Vnets         TenantVnets `json:"vnets"`
+		AllocationMode string     `json:"allocationMode,omitempty"`
 
 		PKeyValue           string `json:"pkeyValue,omitempty"`
 		UFMAllocatedPorts   int    `json:"ufmAllocatedPorts,omitempty"`
@@ -833,6 +846,7 @@ func (t *TenantData) UnmarshalJSON(data []byte) error {
 		AllotedGpus:    aux.AllotedGpus,
 		FabricName:     aux.FabricName,
 		Vnets:          aux.Vnets,
+		AllocationMode: aux.AllocationMode,
 
 		PKeyValue:           aux.PKeyValue,
 		UFMAllocatedPorts:   aux.UFMAllocatedPorts,
@@ -857,6 +871,7 @@ type TenantResponse struct {
 	Servers        []string `json:"servers,omitempty"`
 	AllotedGpus    string   `json:"allotedGpus"`
 	VnetsName      string   `json:"vnetsName,omitempty"`
+	AllocationMode string   `json:"allocationMode,omitempty"`
 
 	// UFM-specific fields (IB_EW fabrics). Empty/zero when the tenant's fabric is NMXC.
 	PKeyValue           string `json:"pkeyValue,omitempty"`
@@ -1041,6 +1056,7 @@ func (c *APIClient) GetTenantWithFabric(fabricName string, tenantName string) (*
 		GpusAllocated:  apiResponse.Tenant.GpusAllocated,
 		AllotedGpus:    apiResponse.Tenant.AllotedGpus,
 		VnetsName:      apiResponse.Tenant.Vnets.Name,
+		AllocationMode: apiResponse.Tenant.AllocationMode,
 
 		PKeyValue:           apiResponse.Tenant.PKeyValue,
 		UFMAllocatedPorts:   apiResponse.Tenant.UFMAllocatedPorts,

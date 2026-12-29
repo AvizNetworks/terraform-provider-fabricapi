@@ -47,6 +47,9 @@ type fakeFM struct {
 	// Paged data for the data source tests.
 	tenantIPs map[string][]IpamAllocation // fabric/tenant -> allocations
 	leases    map[string][]DhcpLease      // fabric/tenant -> leases
+
+	// 802.1X and tenants (dot1x_fake_test.go); created on first use.
+	dot1x *fakeDot1xState
 }
 
 type fakeRequest struct {
@@ -56,6 +59,7 @@ type fakeRequest struct {
 	Auth   string
 	Body   map[string]any
 	Raw    string
+	Header http.Header
 }
 
 type fakeResponse struct {
@@ -142,7 +146,7 @@ func envelopeErr(code, msg string) map[string]any {
 
 func (f *fakeFM) serve(w http.ResponseWriter, r *http.Request) {
 	raw, _ := io.ReadAll(r.Body)
-	req := fakeRequest{Method: r.Method, Path: r.URL.Path, Query: r.URL.RawQuery, Auth: r.Header.Get("Authorization"), Raw: string(raw)}
+	req := fakeRequest{Method: r.Method, Path: r.URL.Path, Query: r.URL.RawQuery, Auth: r.Header.Get("Authorization"), Raw: string(raw), Header: r.Header.Clone()}
 	if len(raw) > 0 {
 		_ = json.Unmarshal(raw, &req.Body)
 	}
@@ -159,6 +163,9 @@ func (f *fakeFM) serve(w http.ResponseWriter, r *http.Request) {
 	}
 
 	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+	if f.serveDot1x(w, r, parts, raw) {
+		return
+	}
 	switch {
 	case parts[0] == "netops" && len(parts) >= 2:
 		f.serveNetOps(w, r, parts, raw)
